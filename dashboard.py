@@ -4025,15 +4025,16 @@ with tabs[3]:
             st.divider()
 
             # ---- Powerball chart ----
-            st.markdown("### Powerball (1–10)")
+            st.markdown(f"### Powerball (1–{POWERBALL_MAX})")
 
             fig2, ax2 = plt.subplots(figsize=(7, 3.5), constrained_layout=True)
             colours2 = np.where(
-                np.arange(10) == top5_pb[0],
+                np.arange(POWERBALL_MAX) == top5_pb[0],
                 "#e74c3c",
-                np.where(np.isin(np.arange(10), top5_pb), "#f39c12", "#27ae60"),
+                np.where(np.isin(np.arange(POWERBALL_MAX), top5_pb), "#f39c12", "#27ae60"),
             )
 
+            ax2.axvspan(10.5, POWERBALL_MAX + 0.5, color="gray", alpha=0.15, zorder=0)
             ax2.bar(
                 np.arange(1, POWERBALL_MAX + 1),
                 pb_freq,
@@ -4045,7 +4046,7 @@ with tabs[3]:
             ax2.set_ylabel("Frequency (number of draws)")
             ax2.set_title("Occurrence Frequency of Powerball Numbers Across All Draws")
             ax2.set_xticks(range(1, POWERBALL_MAX + 1))
-            ax2.set_xlim(0.5, 10.5)
+            ax2.set_xlim(0.5, POWERBALL_MAX + 0.5)
 
             for rank, idx in enumerate(top5_pb, 1):
                 n = idx + 1
@@ -4064,7 +4065,10 @@ with tabs[3]:
             plt.close(fig2)
 
             top5_pb_info = ", ".join(f"#{n+1} ({int(pb_freq[n])})" for n in top5_pb)
-            st.caption(f"**Top 5 Powerballs:** {top5_pb_info}")
+            st.caption(
+                f"**Top 5 Powerballs:** {top5_pb_info}  \n"
+                f"_Shaded region (11–14) = post-2026-09-16 rule era._"
+            )
 
             # Optional raw data expander
             with st.expander("View raw frequency table"):
