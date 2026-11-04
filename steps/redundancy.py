@@ -14,10 +14,11 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from era_features import powerball_pool_size
 from pipeline import DataPipeline
 
 NUM_MAIN_NUMBERS = 40
-NUM_POWERBALL_NUMBERS = 10
+NUM_POWERBALL_NUMBERS = powerball_pool_size()
 NUM_TOTAL_NUMBERS = NUM_MAIN_NUMBERS + NUM_POWERBALL_NUMBERS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
