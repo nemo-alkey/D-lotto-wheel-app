@@ -50,6 +50,7 @@ from email.message import EmailMessage
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lotto_wheels import DIVISIONS, WHEELS, load_draws
+from powerball_rules import POWERBALL_MAX_NEW
 
 # ---------------------------------------------------------------------------
 # Scoring
@@ -247,7 +248,7 @@ def main() -> None:
     parser.add_argument(
         "--pb",
         type=int,
-        help="Powerball for custom draw (1–10)",
+        help=f"Powerball for custom draw (1–{POWERBALL_MAX_NEW})",
         metavar="N",
     )
     parser.add_argument(
@@ -274,8 +275,9 @@ def main() -> None:
         except ValueError:
             print("Error: --draw must be 6 unique comma-separated numbers 1–40.")
             sys.exit(1)
-        if args.pb is None or not (1 <= args.pb <= 10):
-            print("Error: --pb is required and must be 1–10 when using --draw.")
+        # Custom draws have no date, so validate against the current rules.
+        if args.pb is None or not (1 <= args.pb <= POWERBALL_MAX_NEW):
+            print(f"Error: --pb is required and must be 1–{POWERBALL_MAX_NEW} when using --draw.")
             sys.exit(1)
         draw_pb = args.pb
         draw_date = "Custom"

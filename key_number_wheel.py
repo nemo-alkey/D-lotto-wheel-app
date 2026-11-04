@@ -14,6 +14,8 @@ import sys
 from itertools import combinations
 from pathlib import Path
 
+from powerball_rules import POWERBALL_MAX_NEW
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate key-number lottery wheels")
@@ -30,7 +32,10 @@ def main() -> int:
         help="Comma-separated list of numbers that must appear in every ticket",
     )
     parser.add_argument(
-        "--powerball", type=int, default=1, help="Powerball number to use (1-10, default 1)"
+        "--powerball",
+        type=int,
+        default=1,
+        help=f"Powerball number to use (1-{POWERBALL_MAX_NEW}, default 1)",
     )
     parser.add_argument(
         "--ticket-size", type=int, default=6, help="Number of main numbers per ticket (default 6)"
@@ -52,8 +57,8 @@ def main() -> int:
     if len(keys) > args.ticket_size:
         print("Too many key numbers for the ticket size.")
         return 1
-    if not (1 <= args.powerball <= 10):
-        print("Powerball must be between 1 and 10.")
+    if not (1 <= args.powerball <= POWERBALL_MAX_NEW):
+        print(f"Powerball must be between 1 and {POWERBALL_MAX_NEW}.")
         return 1
 
     # Remaining numbers (pool minus keys) that can fill the rest of each ticket

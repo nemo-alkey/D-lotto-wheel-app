@@ -429,7 +429,7 @@ def check_wheel(name: str, draw_numbers: str, powerball: int) -> None:
     draw_numbers : str
         Comma-separated list of 6 main numbers (1-40).
     powerball : int
-        Powerball number (1-10).
+        Powerball number (era-dependent; maximum POWERBALL_MAX).
 
     Raises
     ------
@@ -460,8 +460,8 @@ def check_wheel(name: str, draw_numbers: str, powerball: int) -> None:
         print("Error: duplicate numbers in draw.")
         sys.exit(1)
 
-    if not isinstance(powerball, int) or powerball < 1 or powerball > 10:
-        print("Error: powerball must be an integer between 1 and 10.")
+    if not isinstance(powerball, int) or powerball < 1 or powerball > POWERBALL_MAX:
+        print(f"Error: powerball must be an integer between 1 and {POWERBALL_MAX}.")
         sys.exit(1)
 
     # Try to find this draw in the database to get real prize payouts
@@ -566,7 +566,7 @@ def check_all_wheels(
     draw_nums : list[int] or tuple[int]
         6 main draw numbers (1-40).
     draw_pb : int
-        Powerball number (1-10).
+        Powerball number (era-dependent).
     draw_bonus : int
         Bonus ball number (1-40).
     draw_date : str
@@ -804,7 +804,7 @@ def lucky_dip(draws: list[tuple[list[int], int, int, str]]) -> None:
     """
     if len(draws) == 0:
         nums = sorted(random.sample(range(1, 41), 6))
-        pb = random.randint(1, 10)
+        pb = random.randint(1, POWERBALL_MAX)
         _print_dip(nums, pb, None)
         return
 
@@ -880,7 +880,7 @@ def lucky_dip(draws: list[tuple[list[int], int, int, str]]) -> None:
     # Absolute fallback
     if best is None:
         nums = sorted(random.sample(range(1, 41), 6))
-        pb = random.randint(1, 10)
+        pb = random.randint(1, POWERBALL_MAX)
         best = (nums, pb)
         n_pos = sum(1 for n in nums if n in pos_pool)
         n_neg = 6 - n_pos

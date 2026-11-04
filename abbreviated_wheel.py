@@ -7,6 +7,8 @@ from pathlib import Path
 
 import streamlit as st
 
+from powerball_rules import POWERBALL_MAX_NEW
+
 # ── Page config ─────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="Abbreviated Wheel Generator",
@@ -17,7 +19,7 @@ st.set_page_config(
 # ── Constants ───────────────────────────────────────────────────────────
 LOTTO_MIN, LOTTO_MAX = 1, 40
 TICKET_SIZE = 6
-PB_MIN, PB_MAX = 1, 10
+PB_MIN, PB_MAX = 1, POWERBALL_MAX_NEW
 COST_PER_LINE = 0.70
 DB_PATH = Path.cwd() / "data" / "lotto.db"
 
@@ -232,7 +234,7 @@ with col2:
     )
     powerball = None
     if pb_option == "Fixed number":
-        powerball = st.number_input("Fixed Powerball", min_value=1, max_value=10, value=7)
+        powerball = st.number_input("Fixed Powerball", min_value=1, max_value=PB_MAX, value=7)
     elif pb_option == "Hot number":
         powerball = get_hot_powerball()
         st.caption(f"Hot Powerball: **{powerball}**")

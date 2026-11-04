@@ -54,6 +54,8 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, cast
 
+from powerball_rules import POWERBALL_MAX_NEW
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -227,7 +229,7 @@ def extract_numbers_ocr(image_bytes: bytes) -> tuple[list[int], int, int | None]
     main = plausible[:NUM_MAIN]
     bonus = plausible[NUM_MAIN]
     pb: int | None = None
-    if len(plausible) > NUM_MAIN + 1 and 1 <= plausible[NUM_MAIN + 1] <= 10:
+    if len(plausible) > NUM_MAIN + 1 and 1 <= plausible[NUM_MAIN + 1] <= POWERBALL_MAX_NEW:
         pb = plausible[NUM_MAIN + 1]
 
     main, bonus = validate_numbers(main, bonus)
