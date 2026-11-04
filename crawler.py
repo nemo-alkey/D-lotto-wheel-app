@@ -35,6 +35,7 @@ USER_AGENT = (
 
 NUMBER_RE = re.compile(r"\b([1-9]|[12]\d|3[0-9]|40)\b")
 from config.settings import DB_PATH
+from powerball_rules import POWERBALL_MAX_NEW
 
 PROGRESS_FILE = "crawl_progress.txt"
 
@@ -45,13 +46,15 @@ PROGRESS_FILE = "crawl_progress.txt"
 
 
 def _init_db(conn: sqlite3.Connection) -> None:
-    conn.execute("""
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS draws (
             draw_id    INTEGER PRIMARY KEY,
             draw_date  TEXT NOT NULL UNIQUE,
             numbers    TEXT NOT NULL,
             bonus      INTEGER CHECK (bonus BETWEEN 1 AND 40),
-            powerball  INTEGER CHECK (powerball BETWEEN 1 AND 10)
+            powerball  INTEGER CHECK (powerball BETWEEN 1 AND {POWERBALL_MAX_NEW}),
+            draw_number INTEGER,
+            rule_era   TEXT
         )
     """)
     conn.commit()

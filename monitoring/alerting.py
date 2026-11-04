@@ -30,6 +30,7 @@ try:
 except ImportError:  # pragma: no cover - requests is a pinned dependency
     requests = None  # type: ignore[assignment]
 
+from config.settings import DB_PATH as CANONICAL_DB_PATH
 from monitoring import health as _health
 
 # ---------------------------------------------------------------------------
@@ -44,7 +45,7 @@ try:
 
     _DB_PATH = settings.db_path
 except ImportError:
-    _DB_PATH = os.path.join(_ROOT, "lotto.db")
+    _DB_PATH = CANONICAL_DB_PATH
 
 from config_manager import get_settings
 

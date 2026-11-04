@@ -26,9 +26,8 @@ from typing import Any
 
 import requests
 
+from config.settings import DB_PATH
 from powerball_rules import validate_powerball
-
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "lotto.db")
 API_BASE = "https://pathway.mylotto.co.nz/api/results/v1/results/lotto"
 LOG_FILE = "update_draws.log"
 USER_AGENT = (

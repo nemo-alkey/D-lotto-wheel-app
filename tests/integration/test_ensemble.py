@@ -14,19 +14,25 @@ def test_powerball_probabilities_cover_all_fourteen_numbers(
     """Powerballs 11-14 must contribute to the current probability pool."""
     predictor = EnsemblePredictor.__new__(EnsemblePredictor)
     predictor.draws = [
-        ([1, 2, 3, 4, 5, 6], 10, 0, "2026-09-16"),
-        ([7, 8, 9, 10, 11, 12], 11, 0, "2026-09-19"),
-        ([13, 14, 15, 16, 17, 18], 14, 0, "2026-09-23"),
+        ([1, 2, 3, 4, 5, 6], powerball, 0, "2026-09-16")
+        for powerball in range(1, POWERBALL_MAX_NEW + 1)
     ]
+    predictor.draws.extend(
+        [
+            ([1, 2, 3, 4, 5, 6], 0, 0, "2026-09-16"),
+            ([1, 2, 3, 4, 5, 6], 15, 0, "2026-09-16"),
+        ]
+    )
     predictor.weights = {}
     monkeypatch.setattr(predictor, "predict_main_numbers", lambda top_n: [])
 
     result = predictor.predict_all(main_top=0, bonus_top=0, pb_top=POWERBALL_MAX_NEW)
     scores = dict(result["powerball"])
 
+    assert POWERBALL_MAX_NEW == 14
     assert set(scores) == set(range(1, POWERBALL_MAX_NEW + 1))
-    assert scores[11] > 0
-    assert scores[14] > 0
+    for powerball in range(1, POWERBALL_MAX_NEW + 1):
+        assert scores[powerball] == pytest.approx(1 / POWERBALL_MAX_NEW, abs=1e-6)
     assert sum(scores.values()) == pytest.approx(1.0, abs=1e-5)
 
 

@@ -1,4 +1,4 @@
-"""Smoke-test the new v2 endpoints against a COPY of lotto.db (temp cwd)."""
+"""Smoke-test the new v2 endpoints against a copy of the canonical database."""
 
 import os
 import shutil
@@ -6,8 +6,10 @@ import sqlite3
 import sys
 import tempfile
 
+from config.settings import DB_PATH
+
 tmp = tempfile.mkdtemp(prefix="lottosmoke_")
-shutil.copy("lotto.db", os.path.join(tmp, "lotto.db"))
+shutil.copy(DB_PATH, os.path.join(tmp, "lotto.db"))
 os.chdir(tmp)
 sys.path.insert(0, r"D:\lotto-wheel-app")
 

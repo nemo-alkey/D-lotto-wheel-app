@@ -65,7 +65,7 @@ def test_health_payload_shape(client: TestClient) -> None:
 
 def test_health_503_on_database_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(health_checks, "check_database", lambda path: "fail: connection timeout")
-    result = health_checks.run_all_checks("lotto.db", "redis://localhost:6379", "2.0.0")
+    result = health_checks.run_all_checks(DB_PATH, "redis://localhost:6379", "2.0.0")
     assert result["status"] == "unhealthy"
     assert result["http_status"] == 503
 
@@ -177,7 +177,7 @@ def test_disk_and_memory_checks_return_status_strings() -> None:
 
 
 def test_last_draw_age_numeric_or_none() -> None:
-    age = health_checks.last_draw_age_hours("lotto.db")
+    age = health_checks.last_draw_age_hours(DB_PATH)
     assert age is None or age >= 0
 
 

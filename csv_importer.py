@@ -22,6 +22,7 @@ import sqlite3
 from datetime import datetime
 
 from config.settings import DB_PATH
+from powerball_rules import POWERBALL_MAX_NEW
 
 # Common column name patterns for auto-detection
 DATE_PATTERNS = ["draw_date", "date", "drawdate", "draw date"]
@@ -110,13 +111,15 @@ def import_csv(
         return 0
 
     conn = sqlite3.connect(DB_PATH)
-    conn.execute("""
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS draws (
             draw_id    INTEGER PRIMARY KEY,
             draw_date  TEXT NOT NULL UNIQUE,
             numbers    TEXT NOT NULL,
             bonus      INTEGER CHECK (bonus BETWEEN 1 AND 40),
-            powerball  INTEGER CHECK (powerball BETWEEN 1 AND 10)
+            powerball  INTEGER CHECK (powerball BETWEEN 1 AND {POWERBALL_MAX_NEW}),
+            draw_number INTEGER,
+            rule_era   TEXT
         )
     """)
     conn.commit()

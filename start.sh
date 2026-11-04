@@ -68,15 +68,12 @@ else
         echo "[pip] Done."
     fi
 
-    # Ensure database exists
-    if [ ! -f lotto.db ]; then
-        echo "[db] Initialising lotto.db..."
-        python -c "
+    # Ensure the canonical database exists (idempotent initialization)
+    python -c "
 import database
 database.initialize_database()
-print('[db] lotto.db created.')
+print('[db] Canonical database ready.')
 "
-    fi
 
     # Show draw count
     echo "[db] Draw count: $(python -c "

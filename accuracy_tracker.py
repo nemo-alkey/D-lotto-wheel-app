@@ -10,7 +10,9 @@ from typing import Any
 
 import numpy as np
 
-DB_PATH = Path("data/lotto.db")
+from config.settings import DB_PATH as CANONICAL_DB_PATH
+
+DB_PATH = Path(CANONICAL_DB_PATH)
 LEADERBOARD_WINDOWS = [10, 20, 50]
 TOP_K_VALUES = [10, 15, 20]
 

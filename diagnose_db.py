@@ -5,11 +5,9 @@ import os
 import sqlite3
 from pathlib import Path
 
-possible_paths = [
-    Path("data/lotto.db").resolve(),
-    Path("lotto.db").resolve(),
-    Path("../data/lotto.db").resolve(),
-]
+from config.settings import DB_PATH
+
+possible_paths = [Path(DB_PATH)]
 
 print("Current working directory:", Path.cwd())
 print()
