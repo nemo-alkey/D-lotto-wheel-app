@@ -28,7 +28,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lotto_wheels import WHEELS, load_draws
-from powerball_rules import POWERBALL_CHANGE_DATE, powerball_era
+from powerball_rules import POWERBALL_CHANGE_DATE, POWERBALL_MAX_NEW, powerball_era, validate_powerball
 
 #: ISO date of the first new-rules draw (Powerball pool 1-14, Division 8).
 POWERBALL_CHANGE_DATE_ISO = POWERBALL_CHANGE_DATE.isoformat()
@@ -162,6 +162,11 @@ def score_ticket(
     return matches, bonus_match, pb_hit
 
 
+def _powerball_for_scoring(draw_pb: int, override: int | None, draw_date: str) -> int:
+    """Resolve and validate a replayed Powerball against that draw's rule era."""
+    return validate_powerball(override if override is not None else draw_pb, draw_date)
+
+
 # ---------------------------------------------------------------------------
 # Backtest
 # ---------------------------------------------------------------------------
@@ -251,8 +256,16 @@ def backtest(wheel_name: str, num_draws: int | None, draw_pb_override: int | Non
     for draw_nums, draw_pb, draw_bonus, draw_date in recent:
         draw_set = set(draw_nums)
         pool_overlap = len(draw_set & pool)
-        # Use override PB for scoring if provided
-        score_pb = draw_pb_override if draw_pb_override is not None else draw_pb
+        # Overrides must be valid for each replayed draw's era, not just one era.
+        try:
+            score_pb = _powerball_for_scoring(draw_pb, draw_pb_override, draw_date)
+        except ValueError:
+            era = powerball_era(draw_date)
+            if draw_pb_override is not None:
+                print(f"Error: --draw-pb {draw_pb_override} is invalid for draw {draw_date} ({era} era)")
+            else:
+                print(f"Error: Powerball {draw_pb} is invalid for draw {draw_date} ({era} era)")
+            sys.exit(1)
         # Division mapping for THIS draw's rule era (Div 8 only post-change)
         prize_lookup = prize_lookups[powerball_era(draw_date)]
 
@@ -1319,7 +1332,7 @@ def main() -> None:
         "--draw-pb",
         type=int,
         default=None,
-        help="Override the draw Powerball for all draws (1-10).",
+        help=f"Override the draw Powerball (1-{POWERBALL_MAX_NEW}); validated per replayed era.",
     )
     parser.add_argument(
         "--start-draw",
@@ -1340,8 +1353,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if args.draw_pb is not None and not (1 <= args.draw_pb <= 10):
-        print("Error: --draw-pb must be between 1 and 10.")
+    if args.draw_pb is not None and not (1 <= args.draw_pb <= POWERBALL_MAX_NEW):
+        print(f"Error: --draw-pb must be between 1 and {POWERBALL_MAX_NEW}.")
         sys.exit(1)
 
     if args.multi:

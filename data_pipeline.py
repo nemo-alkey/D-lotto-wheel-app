@@ -19,6 +19,7 @@ from typing import Any
 from sqlalchemy import text
 
 from database_engine import get_engine
+from powerball_rules import validate_powerball
 
 LOG_FILE = "data_pipeline.log"
 
@@ -276,7 +277,9 @@ def validate_db() -> dict[str, Any]:
                 break
         if bonus and not (1 <= bonus <= 40):
             issues["bad_bonus"].append(f"{date}: bonus {bonus}")
-        if not (1 <= pb <= 10):
+        try:
+            validate_powerball(pb, date)
+        except ValueError:
             issues["bad_pb"].append(f"{date}: powerball {pb}")
 
     conn.close()
