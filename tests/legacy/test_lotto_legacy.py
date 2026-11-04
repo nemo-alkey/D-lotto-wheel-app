@@ -1,4 +1,8 @@
-"""Tests for core functions in lotto_wheels.py and rotation_scheduler.py."""
+"""Legacy lotto test suite.
+
+Moved under tests/ in B3 so pytest.ini's testpaths = tests collects it.
+PB bounds updated to the 1-14 era (2026-09-16 onwards).
+"""
 
 import csv
 import io
@@ -24,6 +28,7 @@ from lotto_wheels import (
     show_wheel,
     sum_range,
 )
+from powerball_rules import POWERBALL_MAX_NEW
 from rotation_scheduler import bayesian_posterior as rot_bayesian
 from rotation_scheduler import build_rotation
 
@@ -46,7 +51,7 @@ class TestWheels:
         for name, (tickets, pb) in WHEELS.items():
             assert isinstance(tickets, list), f"{name}: tickets not a list"
             assert len(tickets) > 0, f"{name}: empty tickets"
-            assert isinstance(pb, int) and 1 <= pb <= 10, f"{name}: invalid PB {pb}"
+            assert isinstance(pb, int) and 1 <= pb <= POWERBALL_MAX_NEW, f"{name}: invalid PB {pb}"
             for t in tickets:
                 assert len(t) == 6, f"{name}: ticket has {len(t)} numbers"
                 assert all(1 <= n <= 40 for n in t), f"{name}: number out of range"
@@ -129,7 +134,7 @@ class TestCheckWheel:
 
     def test_bad_powerball_exits(self) -> None:
         with patch.object(sys, "exit") as mock_exit:
-            check_wheel("double", "1,2,3,4,5,6", 11)
+            check_wheel("double", "1,2,3,4,5,6", 15)
             mock_exit.assert_called_once_with(1)
 
     def test_jackpot7_full_match(self) -> None:
