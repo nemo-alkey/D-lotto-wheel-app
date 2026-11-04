@@ -3069,7 +3069,9 @@ with tabs[2]:
         with col1:
             draw_input = st.text_input("Draw numbers (comma-separated)", "11,12,17,22,28,32")
         with col2:
-            pb_input = st.number_input("Powerball", min_value=1, max_value=10, value=3)
+            pb_input = st.number_input(
+                "Powerball", min_value=1, max_value=POWERBALL_MAX, value=3
+            )
 
         wheel_to_check = st.selectbox(
             "Wheel", wheel_names, key="check_wheel", label_visibility="collapsed"

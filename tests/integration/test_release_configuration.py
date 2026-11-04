@@ -75,6 +75,23 @@ def test_check_numbers_ui_uses_current_powerball_pool() -> None:
     assert "pb > 10" not in page
 
 
+def test_check_draw_input_uses_current_powerball_pool() -> None:
+    tree = ast.parse((PROJECT_ROOT / "dashboard.py").read_text(encoding="utf-8"))
+    powerball_inputs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "st.number_input"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "Powerball"
+    ]
+
+    assert len(powerball_inputs) == 1
+    keywords = {keyword.arg: keyword.value for keyword in powerball_inputs[0].keywords}
+    assert ast.unparse(keywords["max_value"]) == "POWERBALL_MAX"
+
+
 def test_current_powerball_constant_is_fourteen() -> None:
     assert POWERBALL_MAX_NEW == 14
 
