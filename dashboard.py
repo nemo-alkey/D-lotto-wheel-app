@@ -375,14 +375,16 @@ except ImportError:
 
 
 def wheel_guarantee(name: str) -> str:
-    guarantees = {
-        "single1": "4-win if 4 of your 10 numbers are drawn",
-        "single2": "4-win if 4 of your 10 numbers are drawn",
-        "double": "Two 4-wins if 4 of your 10 numbers are drawn",
-        "five-if-six": "5-win if all 6 numbers are within your 11 numbers",
-        "jackpot7": "Jackpot (6-win) if all 6 numbers are within your 7 numbers",
-    }
-    return guarantees.get(name, "See documentation")
+    """Human-readable guarantee from the exhaustively verified metadata.
+
+    C1 fix (audit 2026-12-15): the previous hardcoded claims overstated what
+    the presets cover (single1/single2 are 4-if-5, not 4-if-4; five-if-six is
+    4-if-6, not 5-if-6). Claims now come from lotto_wheels.WHEEL_GUARANTEES.
+    """
+    from lotto_wheels import WHEEL_GUARANTEES
+
+    entry = WHEEL_GUARANTEES.get(name)
+    return entry[3] if entry else "See documentation"
 
 
 def pool_of(wheel: str) -> list[int]:

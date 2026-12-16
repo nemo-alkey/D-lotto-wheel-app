@@ -71,48 +71,25 @@ GUARANTEES: dict[str, tuple[str, Any, Any]] = {}
 
 
 def _register_guarantees() -> None:
-    """Populate GUARANTEES from wheel pool + ticket analysis."""
-    for name, (tickets, _pb) in WHEELS.items():
-        pool: set[int] = set()
-        for t in tickets:
-            pool.update(t)
+    """Populate GUARANTEES from the verified WHEEL_GUARANTEES metadata.
 
-        if name == "jackpot7":
+    C1 fix (audit 2026-12-15): claims are no longer hardcoded per wheel name
+    (they overstated the single wheels as 4-if-4 and five-if-six as 5-if-6).
+    They now come from lotto_wheels.WHEEL_GUARANTEES, which the exhaustive
+    unit tests verify against the actual ticket data.
+    """
+    from lotto_wheels import WHEEL_GUARANTEES
 
-            def cond(ov: int) -> bool:
-                return ov >= 6
+    for name in WHEELS:
+        trigger, win, min_tickets, desc = WHEEL_GUARANTEES[name]
 
-            def guar(matches: list[int], ov: int) -> bool:
-                return any(m >= 6 for m in matches)
+        def cond(ov: int, _trigger: int = trigger) -> bool:
+            return ov >= _trigger
 
-            desc = "6-win when all 6 draw numbers are in the pool"
-        elif name == "five-if-six":
-
-            def cond(ov: int) -> bool:
-                return ov >= 6
-
-            def guar(matches: list[int], ov: int) -> bool:
-                return any(m >= 5 for m in matches)
-
-            desc = "5-win when all 6 draw numbers are in the pool"
-        elif name == "double":
-
-            def cond(ov: int) -> bool:
-                return ov >= 4
-
-            def guar(matches: list[int], ov: int) -> bool:
-                return sum(1 for m in matches if m >= 4) >= 2
-
-            desc = "Two 4-wins when 4+ draw numbers are in the pool"
-        else:  # single wheels
-
-            def cond(ov: int) -> bool:
-                return ov >= 4
-
-            def guar(matches: list[int], ov: int) -> bool:
-                return any(m >= 4 for m in matches)
-
-            desc = "4-win when 4+ draw numbers are in the pool"
+        def guar(
+            matches: list[int], ov: int, _win: int = win, _min: int = min_tickets
+        ) -> bool:
+            return sum(1 for m in matches if m >= _win) >= _min
 
         GUARANTEES[name] = (desc, cond, guar)
 

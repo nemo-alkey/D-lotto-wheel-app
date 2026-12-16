@@ -27,6 +27,10 @@ from sqlalchemy import text
 # Use the unified database layer (SQLAlchemy, supports SQLite + PostgreSQL)
 from database_engine import get_engine
 
+# Verified Bluskov designs (C1 fix, audit 2026-12-15): the preset "double"
+# wheel is sourced from the exhaustively verified System #88 in this library.
+from bluskov_wheel_library import DOUBLE_4IF4_10
+
 # ---------- Division payouts (NZ Lotto Powerball estimates) ----------
 DIVISIONS = [
     ("Div 1 (6+PB)", 6, True, 1_000_000),
@@ -245,8 +249,16 @@ def get_bonus_stats(
     return results
 
 
-# ---------- 4. Bluskov wheels (hardcoded) ----------
-# As defined earlier
+# ---------- 4. Preset wheels (hardcoded) ----------
+# C1 fix (audit 2026-12-15): every preset's covering guarantee is registered
+# in WHEEL_GUARANTEES below and exhaustively verified by
+# tests/unit/test_lotto_wheels_guarantees.py. Do not advertise a guarantee
+# that is not registered and verified there.
+#
+# WHEEL_20_SET1 / WHEEL_20_SET2 ("single1" / "single2"): these 20-ticket
+# designs do NOT cover 4-if-4 (9 resp. 21 uncovered 4-subsets of the pool).
+# Their exhaustively verified guarantee is 4-if-5 (in fact >= 2 winning
+# tickets for every 5-subset). The claims were relabelled accordingly.
 WHEEL_20_SET1_NUMBERS = [9, 11, 12, 14, 17, 18, 28, 38, 39, 40]
 WHEEL_20_SET1: list[tuple[int, ...]] = [
     (9, 11, 12, 14, 38, 39),
@@ -296,39 +308,20 @@ WHEEL_20_SET2: list[tuple[int, ...]] = [
 ]
 
 WHEEL_88_NUMBERS = [9, 11, 12, 14, 17, 18, 28, 38, 39, 40]
+# C1 fix (audit 2026-12-15): the previous hardcoded WHEEL_88 was NOT Bluskov
+# System #88 (52 tickets differ from the verified design) and failed even a
+# single 4-if-4 guarantee. Source the verified System #88 from
+# bluskov_wheel_library and map its generic 1..10 indices onto
+# WHEEL_88_NUMBERS. Exhaustively verified: TWO 4-match tickets for every
+# 4-subset of the pool (tests/unit/test_lotto_wheels_guarantees.py).
 WHEEL_88: list[tuple[int, ...]] = [
-    (9, 11, 12, 14, 17, 18),
-    (9, 11, 12, 14, 38, 39),
-    (9, 11, 12, 17, 28, 40),
-    (9, 11, 14, 18, 28, 39),
-    (9, 11, 14, 17, 38, 40),
-    (9, 11, 17, 18, 38, 39),
-    (9, 11, 18, 28, 39, 40),
-    (9, 11, 28, 38, 39, 40),
-    (9, 12, 14, 17, 28, 38),
-    (9, 12, 14, 17, 39, 40),
-    (9, 12, 14, 18, 28, 39),
-    (9, 12, 17, 18, 28, 40),
-    (9, 12, 17, 38, 39, 40),
-    (9, 12, 18, 28, 38, 40),
-    (9, 14, 17, 18, 28, 40),
-    (9, 12, 14, 28, 38, 40),
-    (9, 12, 17, 18, 39, 40),
-    (9, 14, 17, 28, 39, 40),
-    (9, 14, 18, 38, 39, 40),
-    (9, 17, 18, 28, 38, 39),
-    (11, 12, 14, 17, 28, 39),
-    (11, 12, 14, 18, 38, 40),
-    (11, 12, 17, 28, 38, 39),
-    (11, 14, 17, 18, 38, 40),
-    (11, 14, 18, 28, 39, 40),
-    (11, 17, 18, 28, 38, 40),
-    (11, 17, 28, 38, 39, 40),
-    (12, 14, 17, 18, 28, 38),
-    (12, 14, 17, 18, 39, 40),
-    (12, 14, 28, 38, 39, 40),
+    tuple(sorted(WHEEL_88_NUMBERS[i - 1] for i in ticket)) for ticket in DOUBLE_4IF4_10
 ]
 
+# WHEEL_11 ("five-if-six"): historical key name, kept for backward
+# compatibility. The 22-ticket design does NOT guarantee 5-if-6 (42 uncovered
+# 6-subsets); its exhaustively verified guarantee is 4-if-6 (>= 5 winning
+# tickets for every 6-subset). All user-facing claims now say 4-if-6.
 WHEEL_11_NUMBERS = [1, 9, 11, 12, 14, 17, 18, 28, 38, 39, 40]
 WHEEL_11: list[tuple[int, ...]] = [
     (1, 9, 11, 14, 17, 28),
@@ -366,6 +359,50 @@ WHEELS: dict[str, tuple[list[tuple[int, ...]], int]] = {
     "jackpot7": (JACKPOT_7, 3),
 }
 
+#: Exhaustively verified covering guarantees for the preset wheels (C1 fix,
+#: audit 2026-12-15). Single source of truth for every user-facing claim
+#: (CLI, dashboard, backtest, wheel_validator).
+#: Entry: (trigger, win, min_tickets, description) — if `trigger` distinct
+#: pool numbers are drawn, at least `min_tickets` tickets match >= `win` of
+#: them. Verified by exhaustive enumeration of ALL C(pool, trigger) triggers
+#: in tests/unit/test_lotto_wheels_guarantees.py; any change to the ticket
+#: data or to these claims must keep that test green.
+WHEEL_GUARANTEES: dict[str, tuple[int, int, int, str]] = {
+    "single1": (
+        5,
+        4,
+        1,
+        "4-if-5: at least one 4-match ticket if 5 of your 10 numbers are drawn",
+    ),
+    "single2": (
+        5,
+        4,
+        1,
+        "4-if-5: at least one 4-match ticket if 5 of your 10 numbers are drawn",
+    ),
+    "double": (
+        4,
+        4,
+        2,
+        "TWO 4-if-4: at least two 4-match tickets if 4 of your 10 numbers are "
+        "drawn (verified Bluskov System #88)",
+    ),
+    "five-if-six": (
+        6,
+        4,
+        1,
+        "4-if-6: at least one 4-match ticket if all 6 drawn numbers are in your "
+        "11-number pool (key name 'five-if-six' is historical; it does NOT "
+        "guarantee 5-if-6)",
+    ),
+    "jackpot7": (
+        6,
+        6,
+        1,
+        "6-if-6: the jackpot ticket if all 6 drawn numbers are in your 7-number pool",
+    ),
+}
+
 
 def get_bonus_coverage(name: str) -> int:
     """Return bonus coverage (count of distinct main numbers) for a wheel.
@@ -383,13 +420,48 @@ def get_bonus_coverage(name: str) -> int:
     return len(all_nums)
 
 
+def verify_wheel_guarantee(name: str) -> dict[str, Any]:
+    """Exhaustively verify a preset wheel's claimed covering guarantee.
+
+    Enumerates every C(pool, trigger) trigger combination (deterministic, not
+    Monte Carlo) via WheelValidator.validate_guarantee_exhaustive. Used to
+    gate presentation of a wheel (show-wheel / export) so a wheel whose data
+    fails its registered claim is never presented as guaranteed.
+
+    Raises
+    ------
+    ValueError
+        If the wheel is unknown or its tickets do not satisfy the claim
+        registered in WHEEL_GUARANTEES.
+    """
+    from wheel_validator import WheelValidator
+
+    if name not in WHEELS:
+        raise ValueError(f"Unknown wheel: '{name}'")
+    result = WheelValidator(name).validate_guarantee_exhaustive()
+    if not result["passed"]:
+        raise ValueError(
+            f"wheel '{name}' fails its claimed guarantee: "
+            f"{result['failed_triggers']} of {result['triggers_checked']} triggers "
+            f"uncovered; examples: {result['uncovered_examples'][:3]}"
+        )
+    return result
+
+
 # ---------- 5. CLI and main ----------
 def show_wheel(name: str) -> None:
     if name not in WHEELS:
         print("Unknown wheel. Options:", list(WHEELS.keys()))
         return
     tickets, pb = WHEELS[name]
+    # C1 fix: refuse to present a wheel whose data fails its claimed guarantee.
+    try:
+        verify_wheel_guarantee(name)
+    except ValueError as exc:
+        print(f"Refusing to show wheel '{name}': {exc}")
+        return
     print(f"\n--- Wheel: {name}  (bonus coverage: {get_bonus_coverage(name)}) ---")
+    print(f"Guarantee: {WHEEL_GUARANTEES[name][3]}")
     print(f"Tickets: {len(tickets)}")
     print(f"Suggested Powerball: {pb}")
     print("Ticket combinations (main numbers):")
@@ -693,6 +765,13 @@ def export_wheel(name: str, output_path: str, fmt: str = "standard") -> None:
         print(f"Unknown format: '{fmt}' (use 'standard' or 'mylotto')")
         sys.exit(1)
 
+    # C1 fix: refuse to export a wheel whose data fails its claimed guarantee.
+    try:
+        verify_wheel_guarantee(name)
+    except ValueError as exc:
+        print(f"Refusing to export wheel '{name}': {exc}")
+        sys.exit(1)
+
     tickets, pb = WHEELS[name]
 
     if os.path.exists(output_path):
@@ -941,7 +1020,9 @@ def main() -> None:
     if cmd == "report":
         generate_report(draws)
     elif cmd == "list-wheels":
-        print("Wheels:", list(WHEELS.keys()))
+        print("Wheels (guarantees exhaustively verified):")
+        for name in WHEELS:
+            print(f"  {name:<12s} {WHEEL_GUARANTEES[name][3]}")
     elif cmd == "show-wheel" and len(sys.argv) >= 3:
         show_wheel(sys.argv[2])
     elif cmd == "export" and len(sys.argv) >= 4:
