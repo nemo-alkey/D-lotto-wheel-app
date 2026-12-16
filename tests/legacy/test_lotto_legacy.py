@@ -153,14 +153,15 @@ class TestCheckWheel:
         assert "0.00" in output
 
     def test_division_highest_only(self) -> None:
-        """A ticket with 6+PB should only count Div 1, not Div 2 or Div 5."""
+        """Official scoring (C2 fix): a 6+PB ticket counts Lotto Div 1 + PB
+        Div 1 only; the six 5-match tickets with PB hit (no bonus) count
+        Lotto Div 3 + PB Div 3 — not the legacy 'Div 2 (5+PB)'."""
         result = _score_tickets_against_draw("jackpot7", "9,11,12,14,38,39", 3)
-        div1_count = result.get("Div 1 (6+PB)", 0)
-        total_other = sum(v for k, v in result.items() if k != "Div 1 (6+PB)")
         # Only the ticket missing number 40 (not in the draw) matches all 6 draw numbers.
-        # The other 6 tickets have 5 matches + PB hit → Div 2.
-        assert div1_count == 1
-        assert total_other == 6
+        assert result[(1, 1)] == 1
+        # The other 6 tickets have 5 matches + PB hit, bonus not matched → Div 3 + PB Div 3.
+        assert result[(3, 3)] == 6
+        assert sum(result.values()) == 7
 
 
 # =========================================================================
@@ -368,20 +369,28 @@ class TestRotationSchedulerBayesian:
 # =========================================================================
 
 
-def _score_tickets_against_draw(wheel_name: str, draw_str: str, pb: int) -> dict[str, int]:
-    """Run check_wheel logic silently and return division counts."""
-    from lotto_wheels import DIVISIONS, WHEELS
+def _score_tickets_against_draw(
+    wheel_name: str, draw_str: str, pb: int
+) -> dict[tuple[int | None, int | None], int]:
+    """Score tickets with the official resolver (C2 fix).
+
+    Returns counts keyed by (lotto_division, pb_division); non-winning
+    tickets are omitted. Uses prize_calculator.resolve_divisions as the
+    oracle instead of the deprecated private DIVISIONS table.
+    """
+    from lotto_wheels import WHEELS
+    from prize_calculator import resolve_divisions
 
     nums = [int(x.strip()) for x in draw_str.split(",")]
     draw_set = set(nums)
     tickets = cast(Sequence[Sequence[int]], WHEELS[wheel_name][0])
     wheel_pb = WHEELS[wheel_name][1]
-    counts = {d[0]: 0 for d in DIVISIONS}
+    counts: dict[tuple[int | None, int | None], int] = {}
     for ticket in tickets:
         matches = len(set(ticket) & draw_set)
-        pb_hit = wheel_pb == pb
-        for label, main_needed, pb_must_match, _ in DIVISIONS:
-            if matches == main_needed and pb_hit == pb_must_match:
-                counts[label] += 1
-                break
+        lotto_div, pb_div = resolve_divisions(matches, False, wheel_pb == pb)
+        if lotto_div is None and pb_div is None:
+            continue
+        key = (lotto_div, pb_div)
+        counts[key] = counts.get(key, 0) + 1
     return counts

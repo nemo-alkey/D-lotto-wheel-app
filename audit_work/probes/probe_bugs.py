@@ -114,7 +114,14 @@ except ValueError as e:
 # check_wheel: 6 matches, PB miss -> counted as NO WIN
 import prize_calculator, database_engine, database
 prize_calculator.fetch_payouts = lambda *a, **k: None
-prize_calculator.get_prize_for_matches = lambda m, b, p, draw_date=None: {"total_prize": 0.0, "is_estimated": True}
+# C2 fix (audit 2026-12-15): the stub keeps prizes at $0 (offline) but must
+# return the official division fields, because check_wheel now scores via
+# resolve_divisions. The verdict below therefore checks DIVISION COUNTING
+# (is the 6-match counted as Div 1?), not the stubbed dollar total.
+def _stub_prize(m, b, p, draw_date=None):
+    ld, pd = prize_calculator.resolve_divisions(m, b, p, draw_date=draw_date)
+    return {"total_prize": 0.0, "is_estimated": True, "main_division": ld, "pb_division": pd}
+prize_calculator.get_prize_for_matches = _stub_prize
 eng_copy = database_engine.create_engine(f"sqlite:///{Path('probe_copy.db').resolve()}")
 database_engine.get_engine = lambda: eng_copy
 database.get_engine = lambda: eng_copy
@@ -124,7 +131,9 @@ with contextlib.redirect_stdout(buf):
     check_wheel("jackpot7", "9,11,12,14,38,39", 5)  # exact ticket match, wheel_pb=3 != 5
 out = buf.getvalue()
 tp = next((l for l in out.splitlines() if "Total prize" in l), "")
-report("check_wheel: 6-match+PB-miss scored as loss", "0.00" in tp, f"{tp.strip()} | official resolve_divisions(6,False,False)={prize_calculator.resolve_divisions(6, False, False)}")
+div_lines = [l.strip() for l in out.splitlines() if l.strip().startswith("Div ")]
+report("check_wheel: 6-match+PB-miss scored as loss", "Div 1" not in out,
+       f"{tp.strip()} | divisions={div_lines} | official resolve_divisions(6,False,False)={prize_calculator.resolve_divisions(6, False, False)}")
 
 # ============ 4. predictions edge cases ============
 from predictions import frequency, markov, ensemble
