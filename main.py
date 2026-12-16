@@ -222,7 +222,12 @@ def main() -> None:
                 print(f"Invalid input: {e}")
                 continue
 
-            new_id = insert_draw(draw_date, numbers, bonus, powerball)
+            try:
+                new_id = insert_draw(draw_date, numbers, bonus, powerball)
+            except ValueError as e:
+                # C4: insert_draw now validates at the DB boundary.
+                print(f"Invalid draw: {e}")
+                continue
             if not new_id:
                 print("Error inserting draw.")
                 continue

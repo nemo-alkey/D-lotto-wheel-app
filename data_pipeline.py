@@ -145,12 +145,17 @@ class DataFetcher:
         from database import draw_exists as _de
         from database import insert_draw
 
-        new_id = insert_draw(
-            result["draw_date"],
-            result["numbers"],
-            result.get("bonus", 0),
-            result["powerball"],
-        )
+        try:
+            new_id = insert_draw(
+                result["draw_date"],
+                result["numbers"],
+                result.get("bonus", 0),
+                result["powerball"],
+            )
+        except ValueError as e:
+            # C4: invalid draw rejected at the DB boundary — log, don't crash.
+            _log(f"  Invalid draw {result['draw_date']}: {e}")
+            return None
         if new_id is None and _de(result["draw_date"]):
             _log(f"  Draw {result['draw_date']} already exists.")
         elif new_id:
