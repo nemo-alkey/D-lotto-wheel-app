@@ -227,14 +227,17 @@ class TestMetricSemantics:
 
 
 class TestBonusImpactResolverEquivalence:
-    """Confirm bonus_impact's Lotto-only model matches the official resolver.
+    """C3b: bonus_impact's division scoring must equal the official oracle.
 
-    bonus_impact scores REAL draws (no sampling); its DIVISION_RULES must
-    agree with resolve_divisions' lotto component so the fallback prize maps
-    never silently override the official division path.
+    bonus_impact scores REAL draws (no sampling); its Lotto-only division
+    model must agree with resolve_divisions' lotto component (and
+    get_prize_for_matches' tier + label) for EVERY (matches, bonus) pair in
+    BOTH eras, so fallback prize maps never silently override the official
+    division path. Pre-C3b divergence: check_division(6, True) returned
+    None — a 6-main ticket containing the bonus scored as a no-win.
     """
 
-    @pytest.mark.parametrize("m", range(6))
+    @pytest.mark.parametrize("m", range(7))
     @pytest.mark.parametrize("bm", [False, True])
     def test_check_division_matches_official_lotto_component(self, m: int, bm: bool) -> None:
         assert bonus_impact.check_division(m, bm) == prize_calculator.resolve_divisions(m, bm, False)[0]
@@ -244,12 +247,8 @@ class TestBonusImpactResolverEquivalence:
         assert prize_calculator.resolve_divisions(6, True, False)[0] == 1
         assert bonus_impact.check_division(6, False) == 1
 
-    @pytest.mark.xfail(
-        reason="NEW finding (reported, out of C3 scope): check_division(6, True) "
-        "returns None — 6 main + bonus scored as no-win; official rules say Div 1",
-        strict=True,
-    )
-    def test_six_matches_with_bonus_known_divergence(self) -> None:
+    def test_six_matches_with_bonus_is_division_1(self) -> None:
+        """C3b fix: the bonus never demotes a 6-match (was None/no-win)."""
         assert bonus_impact.check_division(6, True) == 1
 
     @pytest.mark.parametrize("m", range(7))
@@ -258,3 +257,66 @@ class TestBonusImpactResolverEquivalence:
             bonus_impact.check_division_without_bonus(m)
             == prize_calculator.resolve_divisions(m, False, False)[0]
         )
+
+    @pytest.mark.parametrize("era", ["2026-09-12", "2026-09-16"])
+    def test_full_oracle_equivalence_tier_and_label(
+        self, era: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """matches 0..6 x bonus T/F x era: tier AND label agree with the oracle."""
+        monkeypatch.setattr(prize_calculator, "fetch_payouts", lambda *a, **k: None)
+        for m in range(7):
+            for bm in (False, True):
+                ld, _pd = prize_calculator.resolve_divisions(m, bm, False, draw_date=era)
+                info = prize_calculator.get_prize_for_matches(m, bm, False, draw_date=era)
+                got = bonus_impact.check_division(m, bm)
+                assert got == ld == info["main_division"], (m, bm, era, got, ld)
+                if ld is None:
+                    assert info["main_label"] == "No win"
+                else:
+                    assert info["main_label"].startswith(f"Div {ld}")
+                assert bonus_impact.check_division_without_bonus(m) == prize_calculator.resolve_divisions(
+                    m, False, False, draw_date=era
+                )[0]
+
+    def test_evaluate_ticket_six_match_pays_div1(self) -> None:
+        """Baseline path: an exact 6-match ticket -> Div 1 prize.
+
+        Note: with a LEGAL draw a 6-match ticket can never contain the bonus
+        (bonus is not a main number), so evaluate_ticket hits (6, False);
+        the (6, True) cell is reachable via force_bonus_match / corrupt draws
+        and is covered by the check_division and what-if tests below.
+        """
+        prizes = {1: 1_000_000.0, 3: 1_000.0}
+        r = bonus_impact.evaluate_ticket([1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6], 40, prizes)
+        assert r.division == 1
+        assert r.prize == pytest.approx(1_000_000.0)
+        assert not r.upgraded_by_bonus  # bonus is irrelevant at 6 matches
+
+    def test_what_if_forced_bonus_six_match_is_div1(self) -> None:
+        """force_bonus_match=True on a 6-match -> Div 1 (the (6, True) cell).
+
+        Pre-C3b this returned None and needed an ad-hoc patch downstream.
+        """
+        prizes = {1: 1_000_000.0}
+        r = bonus_impact.what_if_bonus_override(
+            [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6], 40, True, prizes
+        )
+        assert r.division == 1
+        assert r.prize == pytest.approx(1_000_000.0)
+
+    def test_force_bonus_match_six_match_without_adhoc_patch(self) -> None:
+        """force_bonus_match path: 6-match wins Div 1 via the resolver itself.
+
+        Guards removal of the old ad-hoc `if main_matches == 6 and division
+        is None` patch in run_bonus_impact_backtest.
+        """
+        report = bonus_impact.run_bonus_impact_backtest(
+            [[[1, 2, 3, 4, 5, 6]]],
+            [[1, 2, 3, 4, 5, 6]],
+            [40],
+            {1: 1_000_000.0},
+            force_bonus_match=True,
+        )
+        assert report.total_wins == 1
+        assert report.division_distribution.get(1) == 1
+        assert report.total_prize_with_bonus == pytest.approx(1_000_000.0)
