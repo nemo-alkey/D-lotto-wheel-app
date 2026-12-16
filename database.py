@@ -44,6 +44,12 @@ _draws_table = Table(
     Column("numbers", Text, nullable=False),
     Column("bonus", Integer, nullable=False),
     Column("powerball", Integer, nullable=False),
+    # C5 (audit 2026-12-15): match the migrated live schema (alembic 006) so
+    # fresh DBs created via create_all are canonical too. Row validity is
+    # enforced by validate_draw, NOT by CHECK constraints (which diverged
+    # between fresh and existing DBs and rejected legitimate pre-launch pb=0).
+    Column("draw_number", Integer),
+    Column("rule_era", Text),
 )
 
 _epochs_table = Table(
@@ -112,9 +118,14 @@ def get_connection() -> Connection:
 # ---------------------------------------------------------------------------
 # Schema management
 # ---------------------------------------------------------------------------
-def initialize_database() -> None:
-    """Ensure the 'draws' and 'epochs' tables exist (create if missing)."""
-    engine = get_engine()
+def initialize_database(engine: Any = None) -> None:
+    """Ensure the canonical tables exist (create if missing).
+
+    C5: accepts an optional engine so importers can create the SAME canonical
+    schema on a target path — fresh and existing DBs behave identically.
+    """
+    if engine is None:
+        engine = get_engine()
     # Create tables that don't exist yet
     _metadata.create_all(engine, checkfirst=True)
 

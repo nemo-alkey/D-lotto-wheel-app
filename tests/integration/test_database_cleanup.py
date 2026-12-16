@@ -248,4 +248,8 @@ def test_csv_importer_fresh_schema_accepts_current_powerball(
 
     assert stored_powerball == POWERBALL_MAX_NEW
     assert {"draw_number", "rule_era"} <= columns
-    assert f"powerball BETWEEN 1 AND {POWERBALL_MAX_NEW}" in schema
+    # C5 fix (audit 2026-12-15): the fresh schema is the CANONICAL
+    # database.create_all schema — no CHECK-constraint divergence from
+    # existing DBs. Row validity (including era-correct Powerball) is
+    # enforced by database.validate_draw, not by schema constraints.
+    assert "CHECK" not in schema

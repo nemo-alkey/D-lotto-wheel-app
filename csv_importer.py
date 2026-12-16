@@ -6,6 +6,24 @@ Supports common formats from Kaggle, data.gov, and other sources.
 Auto-detects column mappings based on header names and normalises
 data into the unified lotto.db schema.
 
+C5 fix (audit 2026-12-15) — import policy:
+  * Dates: strict ISO YYYY-MM-DD ONLY. Ambiguous (e.g. 01/02/2025) or
+    unparseable (e.g. 13/13/2025) dates are REJECTED with row number and
+    reason — never guessed day-first/month-first, never stored verbatim.
+  * Every row is validated with database.validate_draw (the C4 boundary
+    validator) before insert: ranges, counts, duplicates, bonus-in-main,
+    era-correct Powerball (pb=0 allowed only before the 2001-02-17 launch).
+  * Duplicate draw_date (within the file or already in the DB) is SKIPPED —
+    the importer's existing intended behavior — and counted separately.
+  * Fresh DBs are created with the CANONICAL schema
+    (database.initialize_database), identical to existing DBs; validity is
+    enforced by validate_draw, not divergent CHECK constraints.
+  * Two-phase import: ALL rows are validated first, then the valid rows are
+    inserted in ONE transaction. A rejected row never touches the DB; a
+    failed transaction rolls back everything.
+  * Per-row REJECTED/SKIPPED report + summary; the CLI exits non-zero if
+    any row was rejected or a structural error occurred.
+
 Usage:
     python csv_importer.py input.csv --date-col Date --numbers-col Numbers
     python csv_importer.py input.csv --auto  # auto-detect columns
@@ -14,15 +32,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import contextlib
 import csv
 import os
 import re
 import sqlite3
+import sys
 from datetime import datetime
 
 from config.settings import DB_PATH
-from powerball_rules import POWERBALL_MAX_NEW
 
 # Common column name patterns for auto-detection
 DATE_PATTERNS = ["draw_date", "date", "drawdate", "draw date"]
@@ -76,10 +93,44 @@ def _auto_detect_columns(headers: list[str]) -> dict[str, str]:
 
 
 def _parse_numbers(value: str) -> list[int]:
-    """Parse numbers from various formats: '1 2 3 4 5 6', '1,2,3,4,5,6', '[1,2,3]'."""
+    """Parse numbers from '1 2 3 4 5 6', '1,2,3,4,5,6', '[1,2,3]' STRICTLY.
+
+    C5 fix: every token must be an integer — non-numeric tokens raise
+    ValueError instead of being silently dropped. Negatives parse here and
+    are rejected by database.validate_draw so the report names the actual
+    rule violated (range, count, duplicates).
+    """
     cleaned = re.sub(r"[\[\]\{\}]", "", value)
-    parts = re.split(r"[\s,;|]+", cleaned.strip())
-    return [int(p) for p in parts if p.strip().lstrip("-").isdigit()]
+    parts = [p for p in re.split(r"[\s,;|]+", cleaned.strip()) if p]
+    if not parts:
+        raise ValueError("empty numbers field")
+    nums: list[int] = []
+    for p in parts:
+        if not re.fullmatch(r"-?\d+", p):
+            raise ValueError(f"non-numeric token {p!r} in numbers field")
+        nums.append(int(p))
+    return nums
+
+
+def _parse_int_field(row: dict, col: str | None, field: str) -> int:
+    """Strict integer parse for bonus/powerball cells.
+
+    Absent column -> 0: bonus=0 is rejected by validate_draw (bonus is always
+    present in legitimate history); powerball=0 is legitimate only before
+    POWERBALL_LAUNCH_DATE (pre-Powerball draws).
+    """
+    if not col:
+        return 0
+    raw = (row.get(col) or "").strip()
+    if not raw:
+        raise ValueError(f"empty {field} value")
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"invalid {field} {raw!r} (expected an integer)") from None
+
+
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def import_csv(
@@ -91,6 +142,11 @@ def import_csv(
     auto: bool = False,
 ) -> int:
     """Import draws from a CSV file into lotto.db.
+
+    C5 fix: strict ISO dates, per-row database.validate_draw, duplicate
+    skipping (file-internal + DB), canonical fresh schema, and a two-phase
+    validate-then-single-transaction import. See the module docstring for
+    the full policy. Prints a per-row REJECTED/SKIPPED report and a summary.
 
     Parameters
     ----------
@@ -106,107 +162,152 @@ def import_csv(
     int
         Number of draws imported.
     """
+    return _import_csv_impl(filepath, date_col, numbers_col, bonus_col, pb_col, auto)["imported"]
+
+
+def _import_csv_impl(
+    filepath: str,
+    date_col: str | None,
+    numbers_col: str | None,
+    bonus_col: str | None,
+    pb_col: str | None,
+    auto: bool,
+) -> dict:
+    """Full import with counts: imported / skipped_duplicate / rejected / error."""
+    import database
+    import database_engine
+
+    counts = {"imported": 0, "skipped_duplicate": 0, "rejected": 0, "error": False}
+
+    def reject(row_num: int, field: str, reason: str) -> None:
+        counts["rejected"] += 1
+        print(f"  Row {row_num}: REJECTED [{field}] {reason}")
+
     if not os.path.exists(filepath):
         print(f"File not found: {filepath}")
-        return 0
+        counts["error"] = True
+        return counts
+
+    # C5: canonical schema — the SAME creation path as the app/migrations, so
+    # a fresh DB behaves identically to an existing one (no CHECK divergence).
+    eng = database_engine.create_engine(f"sqlite:///{DB_PATH}")
+    try:
+        database.initialize_database(eng)
+    finally:
+        eng.dispose()
 
     conn = sqlite3.connect(DB_PATH)
-    conn.execute(f"""
-        CREATE TABLE IF NOT EXISTS draws (
-            draw_id    INTEGER PRIMARY KEY,
-            draw_date  TEXT NOT NULL UNIQUE,
-            numbers    TEXT NOT NULL,
-            bonus      INTEGER CHECK (bonus BETWEEN 1 AND 40),
-            powerball  INTEGER CHECK (powerball BETWEEN 1 AND {POWERBALL_MAX_NEW}),
-            draw_number INTEGER,
-            rule_era   TEXT
-        )
-    """)
-    conn.commit()
+    valid_rows: list[tuple[str, str, int, int]] = []
+    try:
+        with open(filepath, encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames is None:
+                print("No headers found in CSV.")
+                counts["error"] = True
+                return counts
 
-    imported = 0
-    skipped = 0
+            headers = list(reader.fieldnames)
 
-    with open(filepath, encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        if reader.fieldnames is None:
-            print("No headers found in CSV.")
-            conn.close()
-            return 0
+            # Auto-detect
+            if auto or not (date_col and numbers_col):
+                mapping = _auto_detect_columns(headers)
+                date_col = date_col or mapping.get("date")
+                numbers_col = numbers_col or mapping.get("numbers")
+                bonus_col = bonus_col or mapping.get("bonus")
+                pb_col = pb_col or mapping.get("powerball")
 
-        headers = list(reader.fieldnames)
+            if not date_col or not numbers_col:
+                print("Could not identify date and numbers columns.")
+                print(f"Headers: {headers}")
+                print("Try: --date-col NAME --numbers-col NAME")
+                counts["error"] = True
+                return counts
 
-        # Auto-detect
-        if auto or not (date_col and numbers_col):
-            mapping = _auto_detect_columns(headers)
-            date_col = date_col or mapping.get("date")
-            numbers_col = numbers_col or mapping.get("numbers")
-            bonus_col = bonus_col or mapping.get("bonus")
-            pb_col = pb_col or mapping.get("powerball")
+            print(f"Columns: date={date_col}, numbers={numbers_col}, bonus={bonus_col}, pb={pb_col}")
 
-        if not date_col or not numbers_col:
-            print("Could not identify date and numbers columns.")
-            print(f"Headers: {headers}")
-            print("Try: --date-col NAME --numbers-col NAME")
-            conn.close()
-            return 0
+            existing_dates = {r[0] for r in conn.execute("SELECT draw_date FROM draws")}
+            seen_in_file: set[str] = set()
 
-        print(f"Columns: date={date_col}, numbers={numbers_col}, bonus={bonus_col}, pb={pb_col}")
-
-        for row_num, row in enumerate(reader, 2):
-            try:
-                date_raw = row.get(date_col, "").strip()
+            # ---- Phase 1: parse + validate EVERY row (no writes) ----
+            for row_num, row in enumerate(reader, 2):
+                date_raw = (row.get(date_col) or "").strip()
                 if not date_raw:
-                    skipped += 1
+                    reject(row_num, "date", "empty date")
+                    continue
+                if not _ISO_DATE.fullmatch(date_raw):
+                    reject(
+                        row_num,
+                        "date",
+                        f"{date_raw!r} is not ISO YYYY-MM-DD; ambiguous or unparseable "
+                        "dates are rejected, never guessed",
+                    )
+                    continue
+                try:
+                    datetime.strptime(date_raw, "%Y-%m-%d")
+                except ValueError:
+                    reject(row_num, "date", f"{date_raw!r} is not a valid calendar date")
                     continue
 
-                # Parse date
-                date_iso = date_raw
-                for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%Y%m%d"):
-                    try:
-                        date_iso = datetime.strptime(date_raw, fmt).strftime("%Y-%m-%d")
-                        break
-                    except ValueError:
-                        continue
-
-                # Parse numbers
-                nums_raw = row.get(numbers_col, "")
-                numbers = _parse_numbers(nums_raw)
-                if len(numbers) != 6:
-                    skipped += 1
+                try:
+                    numbers = _parse_numbers(row.get(numbers_col) or "")
+                except ValueError as e:
+                    reject(row_num, "numbers", str(e))
                     continue
 
-                bonus = 0
-                if bonus_col:
-                    with contextlib.suppress(ValueError, TypeError):
-                        bonus = int(row.get(bonus_col, "0"))
+                try:
+                    bonus = _parse_int_field(row, bonus_col, "bonus")
+                    powerball = _parse_int_field(row, pb_col, "powerball")
+                except ValueError as e:
+                    reject(row_num, "bonus/powerball", str(e))
+                    continue
 
-                powerball = 0
-                if pb_col:
-                    with contextlib.suppress(ValueError, TypeError):
-                        powerball = int(row.get(pb_col, "0"))
+                try:
+                    database.validate_draw(date_raw, numbers, bonus, powerball, check_duplicate=False)
+                except ValueError as e:
+                    reject(row_num, "draw", str(e))
+                    continue
 
-                nums_str = ",".join(str(n) for n in numbers)
+                # Duplicates: SKIP (the importer's existing intended behavior).
+                if date_raw in seen_in_file:
+                    counts["skipped_duplicate"] += 1
+                    print(f"  Row {row_num}: SKIPPED duplicate date {date_raw} within file")
+                    continue
+                if date_raw in existing_dates:
+                    counts["skipped_duplicate"] += 1
+                    print(f"  Row {row_num}: SKIPPED {date_raw} already in database")
+                    continue
+                seen_in_file.add(date_raw)
+                valid_rows.append((date_raw, ",".join(str(n) for n in numbers), bonus, powerball))
 
-                cur = conn.execute("SELECT COALESCE(MAX(draw_id), 0) FROM draws")
-                new_id = cur.fetchone()[0] + 1
-                conn.execute(
+        # ---- Phase 2: insert all valid rows in ONE transaction ----
+        if valid_rows:
+            try:
+                max_id = conn.execute("SELECT COALESCE(MAX(draw_id), 0) FROM draws").fetchone()[0]
+                conn.execute("BEGIN")
+                conn.executemany(
                     "INSERT INTO draws (draw_id, draw_date, numbers, bonus, powerball) "
                     "VALUES (?, ?, ?, ?, ?)",
-                    (new_id, date_iso, nums_str, bonus, powerball),
+                    [
+                        (max_id + i + 1, d, n, b, p)
+                        for i, (d, n, b, p) in enumerate(valid_rows)
+                    ],
                 )
                 conn.commit()
-                imported += 1
+                counts["imported"] = len(valid_rows)
+            except sqlite3.Error as e:
+                conn.rollback()
+                print(f"Import transaction failed — rolled back, DB unchanged: {e}")
+                counts["rejected"] += len(valid_rows)
+                counts["error"] = True
+    finally:
+        conn.close()
 
-            except sqlite3.IntegrityError:
-                skipped += 1
-            except (ValueError, KeyError) as e:
-                print(f"  Row {row_num}: {e}")
-                skipped += 1
-
-    conn.close()
-    print(f"Imported: {imported}, Skipped: {skipped}")
-    return imported
+    print(
+        f"Imported: {counts['imported']}, "
+        f"Skipped (duplicate): {counts['skipped_duplicate']}, "
+        f"Rejected (invalid): {counts['rejected']}"
+    )
+    return counts
 
 
 def import_csv_draws(
@@ -271,7 +372,7 @@ def main() -> None:
     parser.add_argument("--auto", action="store_true", help="Auto-detect columns")
     args = parser.parse_args()
 
-    import_csv(
+    result = _import_csv_impl(
         args.file,
         date_col=args.date_col,
         numbers_col=args.numbers_col,
@@ -279,6 +380,8 @@ def main() -> None:
         pb_col=args.pb_col,
         auto=args.auto,
     )
+    # C5: non-zero exit when any row was rejected or a structural error occurred.
+    sys.exit(1 if (result["rejected"] or result["error"]) else 0)
 
 
 if __name__ == "__main__":

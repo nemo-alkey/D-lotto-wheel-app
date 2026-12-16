@@ -62,9 +62,13 @@ print("  fetch_all_draws rows:", len(all_d), "| corrupt row silently dropped:",
 # ---- csv_importer ----
 import csv_importer
 print("\n=== csv_importer._parse_numbers ===")
-print("  '1,2,3,4,5,-6'  ->", csv_importer._parse_numbers("1,2,3,4,5,-6"))
-print("  '1,1,2,3,4,5'   ->", csv_importer._parse_numbers("1,1,2,3,4,5"))
-print("  '1,2,3,4,5,abc' ->", csv_importer._parse_numbers("1,2,3,4,5,abc"))
+# C5 fix: strict parsing raises on non-numeric tokens; negatives parse and
+# are rejected per-row by validate_draw during import.
+for _s in ("1,2,3,4,5,-6", "1,1,2,3,4,5", "1,2,3,4,5,abc"):
+    try:
+        print(f"  {_s!r} ->", csv_importer._parse_numbers(_s))
+    except ValueError as _e:
+        print(f"  {_s!r} -> ValueError: {_e}")
 
 csvfile = Path("bad_import.csv")
 csvfile.write_text("Date,Numbers,Bonus,Powerball\n"
@@ -76,11 +80,11 @@ tmp3 = Path("tmp_csv_fresh.db")
 if tmp3.exists(): tmp3.unlink()
 csv_importer.DB_PATH = str(tmp3)
 with contextlib.redirect_stdout(io.StringIO()):
-    n = csv_importer.import_csv(str(csvfile), auto=True)
+    n_fresh = csv_importer.import_csv(str(csvfile), auto=True)
 con = sqlite3.connect(tmp3)
 rows = con.execute("SELECT draw_date, numbers, bonus, powerball FROM draws ORDER BY draw_date").fetchall()
 con.close()
-print(f"\n  FRESH DB (CHECK constraints): imported={n}")
+print(f"\n  FRESH DB (canonical schema): imported={n_fresh}")
 for r in rows: print("   ", r)
 tmp4 = Path("tmp_csv_existing.db")
 if tmp4.exists(): tmp4.unlink()
@@ -89,10 +93,13 @@ con.execute("CREATE TABLE draws (draw_id INTEGER PRIMARY KEY, draw_date TEXT NOT
 con.commit(); con.close()
 csv_importer.DB_PATH = str(tmp4)
 with contextlib.redirect_stdout(io.StringIO()):
-    n = csv_importer.import_csv(str(csvfile), auto=True)
+    n_existing = csv_importer.import_csv(str(csvfile), auto=True)
 con = sqlite3.connect(tmp4)
 rows = con.execute("SELECT draw_date, numbers, bonus, powerball FROM draws ORDER BY draw_date").fetchall()
 con.close()
-print(f"  EXISTING DB (no CHECKs, like live DB): imported={n}")
+print(f"  EXISTING DB (no CHECKs, like live DB): imported={n_existing}")
 for r in rows: print("   ", r)
+# C5 verdict: all 4 rows of bad_import.csv are invalid (bad date, ambiguous
+# date, duplicate mains, out-of-range 41) -> 0 must be imported in BOTH paths.
+print(f"  [{'CONFIRMED' if (n_fresh or n_existing) else 'not-repro'}] csv_importer imports invalid/corrupt rows: fresh={n_fresh}, existing={n_existing} (expected 0)")
 print("\nDONE")
