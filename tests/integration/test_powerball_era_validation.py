@@ -91,56 +91,48 @@ def test_backtest_cli_rejects_fifteen(
     assert f"must be between 1 and {POWERBALL_MAX_NEW}" in capsys.readouterr().out
 
 
-class _FakeResult:
-    def __init__(self, rows: list[tuple[Any, ...]]) -> None:
-        self._rows = rows
-
-    def fetchall(self) -> list[tuple[Any, ...]]:
-        return self._rows
-
-    def __iter__(self):
-        return iter(self._rows)
+# Batch A (M1): the previous _FakeConnection accepted raw SQL strings, which
+# masked the SQLAlchemy 2.x ObjectNotExecutableError crash in validate_db.
+# This test now uses a REAL temp SQLite engine, so reintroducing raw-string
+# execute() fails here immediately.
 
 
-class _FakeConnection:
-    def __init__(self, rows: list[tuple[Any, ...]]) -> None:
-        self._rows = rows
-        self.closed = False
-
-    def execute(self, query: str) -> _FakeResult:
-        if "GROUP BY" in query:
-            return _FakeResult([])
-        if "ORDER BY draw_date" in query:
-            return _FakeResult([(row[0],) for row in self._rows])
-        if "SELECT draw_date, numbers, bonus, powerball FROM draws" in query:
-            return _FakeResult(self._rows)
-        raise AssertionError(f"Unexpected query: {query}")
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _FakeEngine:
-    def __init__(self, rows: list[tuple[Any, ...]]) -> None:
-        self.connection = _FakeConnection(rows)
-
-    def connect(self) -> _FakeConnection:
-        return self.connection
-
-
-def test_validate_db_uses_each_rows_powerball_era(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_validate_db_uses_each_rows_powerball_era(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
     import database_engine
+    from sqlalchemy import text
 
+    eng = database_engine.create_engine(f"sqlite:///{tmp_path / 'era_validate.db'}")
+    monkeypatch.setattr(database_engine, "get_engine", lambda: eng)
     rows = [
         ("2026-09-12", "1,2,3,4,5,6", 7, 10),
         ("2026-09-13", "1,2,3,4,5,6", 7, 11),
         ("2026-09-16", "1,2,3,4,5,6", 7, 14),
         ("2026-09-17", "1,2,3,4,5,6", 7, 15),
     ]
-    engine = _FakeEngine(rows)
-    monkeypatch.setattr(database_engine, "get_engine", lambda: engine)
+    with eng.connect() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE draws (draw_id INTEGER PRIMARY KEY, "
+                "draw_date TEXT NOT NULL UNIQUE, numbers TEXT NOT NULL, "
+                "bonus INTEGER, powerball INTEGER)"
+            )
+        )
+        for i, (d, n, b, p) in enumerate(rows, 1):
+            conn.execute(
+                text(
+                    "INSERT INTO draws (draw_id, draw_date, numbers, bonus, powerball) "
+                    "VALUES (:i, :d, :n, :b, :p)"
+                ),
+                {"i": i, "d": d, "n": n, "b": b, "p": p},
+            )
+        conn.commit()
 
-    issues = data_pipeline.validate_db()
+    try:
+        issues = data_pipeline.validate_db()
+    finally:
+        eng.dispose()
 
     assert issues["bad_pb"] == [
         "2026-09-13: powerball 11",
@@ -148,4 +140,3 @@ def test_validate_db_uses_each_rows_powerball_era(monkeypatch: pytest.MonkeyPatc
     ]
     assert issues["bad_numbers"] == []
     assert issues["bad_bonus"] == []
-    assert engine.connection.closed

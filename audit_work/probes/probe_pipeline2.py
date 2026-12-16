@@ -24,7 +24,8 @@ n = con.execute("SELECT COUNT(*) FROM pipeline_stats").fetchone()[0]
 con.close()
 print("=== _record_stat ===")
 print("  exception raised:", err)
-print("  rows persisted:", n, "(expected 1) ->", "BUG CONFIRMED" if n == 0 else "ok")
+print("  rows persisted:", n, "(expected 1) ->",
+      "[CONFIRMED] _record_stat loses stats" if n == 0 else "[not-repro] _record_stat loses stats")
 
 # ---- insert_draw validation holes ----
 tmp2 = Path("tmp_insert.db")

@@ -13,15 +13,22 @@ Usage:
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import text
 
 from database_engine import get_engine
-from powerball_rules import validate_powerball
+from powerball_rules import POWERBALL_LAUNCH_DATE, parse_draw_date, validate_powerball
 
 LOG_FILE = "data_pipeline.log"
+
+#: First draw of the twice-weekly (Wed/Sat) era — verified against the full
+#: stored history (Batch A / M2): 1987-08-01 → 2015-10-03 is weekly (gap 7,
+#: with 15 legitimate holiday special short-gaps, e.g. New Year 1997-2000,
+#: Dec 2004, Easter 2005); the first Wednesday draw is 2015-10-07 and every
+#: gap from then on is exactly 3 or 4 days.
+TWICE_WEEKLY_START = date(2015, 10, 7)
 
 
 def _log(msg: str) -> None:
@@ -71,7 +78,10 @@ class DataFetcher:
                     "error": error,
                 },
             )
-        conn.commit()
+            # M3 fix (Batch A): commit INSIDE the context manager. The old
+            # dedented commit ran after the connection was returned to the
+            # pool, so the INSERT was rolled back and stats silently lost.
+            conn.commit()
 
     def _try_fetch(self, method: str, date: str | None = None) -> dict[str, Any] | None:
         """Try a single fetch method. Returns draw dict or None."""
@@ -224,17 +234,22 @@ def fetch_latest_job() -> None:
 def validate_db() -> dict[str, Any]:
     """Validate the database for data quality issues.
 
-    Checks: duplicate draw dates, missing draws (gaps > 4 days),
-    invalid number ranges, bonus/powerball ranges.
+    Batch A fixes (audit M1/M2):
+      - M1: all SQL wrapped in sqlalchemy.text() — raw strings crash on the
+        pinned SQLAlchemy 2.x (ObjectNotExecutableError).
+      - M2: era-aware checks. Draw cadence: weekly (gap <= 7) before
+        TWICE_WEEKLY_START (2015-10-07), Wed/Sat (gap <= 4) after; holiday
+        special short-gaps are legitimate. powerball=0 is legitimate before
+        POWERBALL_LAUNCH_DATE (2001-02-17). Real checks are NOT weakened:
+        duplicate dates, out-of-range/duplicate/wrong-count mains,
+        bonus range/bonus-in-main, era PB violations and missing draws
+        within an era are all still flagged.
 
     Returns dict with keys: duplicates, gaps, bad_numbers, bad_bonus, bad_pb.
     """
-    from datetime import datetime
-
     from database_engine import get_engine
 
     engine = get_engine()
-    conn = engine.connect()
     issues: dict[str, list[str]] = {
         "duplicates": [],
         "gaps": [],
@@ -243,51 +258,67 @@ def validate_db() -> dict[str, Any]:
         "bad_pb": [],
     }
 
-    # Duplicates
-    dupes = conn.execute(
-        "SELECT draw_date, COUNT(*) FROM draws GROUP BY draw_date HAVING COUNT(*) > 1"  # type: ignore[call-overload]  # raw SQL string
-    ).fetchall()
-    issues["duplicates"] = [d[0] for d in dupes]
+    with engine.connect() as conn:
+        # Duplicates (dead under the canonical UNIQUE(draw_date), but kept for
+        # legacy schemas without the constraint).
+        dupes = conn.execute(
+            text("SELECT draw_date, COUNT(*) FROM draws GROUP BY draw_date HAVING COUNT(*) > 1")
+        ).fetchall()
+        issues["duplicates"] = [d[0] for d in dupes]
 
-    # Date gaps (> 4 days, expecting Wed/Sat ~3-4 day gaps)
-    rows = conn.execute(  # type: ignore[call-overload]  # raw SQL string
-        "SELECT draw_date FROM draws ORDER BY draw_date"
-    ).fetchall()
-    for i in range(len(rows) - 1):
-        try:
-            d1 = datetime.strptime(rows[i][0], "%Y-%m-%d")
-            d2 = datetime.strptime(rows[i + 1][0], "%Y-%m-%d")
+        # Date gaps — era-aware cadence (M2). Missing draws within an era
+        # still flag: weekly era gap > 7, Wed/Sat era gap > 4.
+        rows = conn.execute(text("SELECT draw_date FROM draws ORDER BY draw_date")).fetchall()
+        for i in range(len(rows) - 1):
+            try:
+                d1 = parse_draw_date(rows[i][0])
+                d2 = parse_draw_date(rows[i + 1][0])
+            except (ValueError, TypeError):
+                issues["gaps"].append(f"{rows[i][0]} → {rows[i+1][0]} (unparseable date)")
+                continue
             gap = (d2 - d1).days
-            if gap > 4:
-                issues["gaps"].append(f"{rows[i][0]} → {rows[i+1][0]} ({gap} days)")
-        except ValueError:
-            pass
+            max_gap = 7 if d2 < TWICE_WEEKLY_START else 4
+            if gap > max_gap:
+                issues["gaps"].append(
+                    f"{rows[i][0]} → {rows[i+1][0]} ({gap} days, expected ≤{max_gap})"
+                )
 
-    # Invalid numbers
-    for row in conn.execute(  # type: ignore[call-overload]  # raw SQL string
-        "SELECT draw_date, numbers, bonus, powerball FROM draws"
-    ):
-        date, nums_str, bonus, pb = row
-        try:
-            nums = [int(x) for x in nums_str.split(",")]
-        except (ValueError, AttributeError):
-            issues["bad_numbers"].append(f"{date}: parse error '{nums_str}'")
-            continue
-        if len(nums) != 6:
-            issues["bad_numbers"].append(f"{date}: {len(nums)} numbers (expected 6)")
-            continue
-        for n in nums:
-            if not (1 <= n <= 40):
-                issues["bad_numbers"].append(f"{date}: number {n} out of range")
-                break
-        if bonus and not (1 <= bonus <= 40):
-            issues["bad_bonus"].append(f"{date}: bonus {bonus}")
-        try:
-            validate_powerball(pb, date)
-        except ValueError:
-            issues["bad_pb"].append(f"{date}: powerball {pb}")
+        # Row-level checks
+        for row in conn.execute(text("SELECT draw_date, numbers, bonus, powerball FROM draws")):
+            draw_date, nums_str, bonus, pb = row
+            try:
+                row_date = parse_draw_date(draw_date)
+            except (ValueError, TypeError):
+                issues["gaps"].append(f"{draw_date}: unparseable draw_date")
+                row_date = None
 
-    conn.close()
+            nums: list[int] | None = None
+            try:
+                nums = [int(x) for x in nums_str.split(",")]
+            except (ValueError, AttributeError):
+                issues["bad_numbers"].append(f"{draw_date}: parse error '{nums_str}'")
+            if nums is not None:
+                if len(nums) != 6:
+                    issues["bad_numbers"].append(f"{draw_date}: {len(nums)} numbers (expected 6)")
+                elif len(set(nums)) != 6:
+                    issues["bad_numbers"].append(f"{draw_date}: duplicate numbers")
+                elif any(not (1 <= n <= 40) for n in nums):
+                    bad = next(n for n in nums if not (1 <= n <= 40))
+                    issues["bad_numbers"].append(f"{draw_date}: number {bad} out of range")
+
+            if not isinstance(bonus, int) or isinstance(bonus, bool) or not (1 <= bonus <= 40):
+                issues["bad_bonus"].append(f"{draw_date}: bonus {bonus}")
+            elif nums is not None and bonus in nums:
+                issues["bad_bonus"].append(f"{draw_date}: bonus {bonus} is a main number")
+
+            if row_date is not None and pb == 0 and row_date < POWERBALL_LAUNCH_DATE:
+                pass  # legitimate pre-Powerball representation (C4/M2)
+            else:
+                try:
+                    validate_powerball(pb, draw_date)
+                except (ValueError, TypeError):
+                    issues["bad_pb"].append(f"{draw_date}: powerball {pb}")
+
     return issues
 
 
