@@ -24,6 +24,14 @@ from typing import Any, cast
 # Div 5: 4 main
 # Div 6: 3 main + bonus
 # Div 7: 3 main
+#
+# This is the LOTTO-ONLY component (no Powerball): it must agree with
+# prize_calculator.resolve_divisions(m, bm, pb_hit=False)[0] — enforced by
+# tests/unit/test_backtest_sampling.py::TestBonusImpactResolverEquivalence.
+# The fallback prize maps below only supply prize AMOUNTS for these
+# divisions; they never override division resolution. Known divergence
+# (reported 2026-12-16, out of C3 scope): check_division(6, True) returns
+# None although 6 main wins Div 1 regardless of the bonus.
 
 DIVISION_RULES = {
     1: {"main": 6, "bonus": False},

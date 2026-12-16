@@ -183,9 +183,11 @@ class TestSimulateBonusEvUpgrades:
         assert result["upgrade_count"] == 0
         assert result["ev_with_bonus"] == result["ev_without_bonus"]
         assert result["bonus_premium_percent"] == 0.0
-        # Quirk in backtest.py: avg_prize_with is total_with / upgrade_count
-        # (not per-sim), so it is 0.0 whenever no upgrades occurred.
-        assert result["avg_prize_with"] == 0.0
+        # C3 fix (audit 2026-12-15): avg_prize_with is now per-sim
+        # (total_with / num_sims) in BOTH modes, so it equals ev_with_bonus
+        # even when no upgrades occurred (the old / upgrade_count quirk
+        # returned 0.0 despite positive total prize).
+        assert result["avg_prize_with"] == pytest.approx(result["ev_with_bonus"], abs=0.01)
 
     def test_pool_allocation_mode_smoke(
         self, mock_payouts: None, sample_wheel: list[tuple[int, ...]]

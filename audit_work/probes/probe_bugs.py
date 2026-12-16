@@ -183,5 +183,41 @@ with contextlib.redirect_stdout(buf):
 report("50-wide model output discarded in post era", "uniform fallback" in buf.getvalue(),
        f"expected_len={gt.NUM_MAIN_NUMBERS + gt.NUM_POWERBALLS}; msg={buf.getvalue().strip()!r}")
 
+# ============ 6. C3: EV simulation draw legality + era-correct PB range ============
+# Post-fix: measure the public sampler directly. Pre-fix: capture
+# simulate_bonus_ev's internal sampling with a recording RNG wrapper.
+try:
+    from backtest import simulate_draws
+    d = simulate_draws(20_000, seed=123)
+    coll = sum(int(b) in set(m) for b, m in zip(d["bonus"], d["mains"]))
+    pb_obs_max = int(d["powerball"].max())
+    report("EV sim illegal bonus / era-wrong PB range",
+           coll > 0 or d["pb_max"] != 14 or pb_obs_max <= 10,
+           f"bonus-in-mains={coll}/20000, pb_max={d['pb_max']}, observed PB max={pb_obs_max}")
+except ImportError:
+    from unittest.mock import patch as _patch
+    import backtest as _bt
+    class _RecRng:
+        def __init__(self, real):
+            self._r = real; self.mains = []; self.bonus = None; self.pb_high = None
+        def choice(self, *a, **k):
+            out = self._r.choice(*a, **k)
+            if a and a[0] == 40 and k.get("size") == 6:
+                self.mains.append(np.asarray(out) + 1)
+            return out
+        def integers(self, low, high=None, **k):
+            out = self._r.integers(low, high, **k)
+            if low == 1 and high == 41: self.bonus = np.asarray(out)
+            if low == 1 and high in (11, 15): self.pb_high = high
+            return out
+        def __getattr__(self, name): return getattr(self._r, name)
+    _rec = _RecRng(np.random.default_rng(123))
+    with _patch.object(_bt.np.random, "default_rng", lambda *a, **k: _rec):
+        _bt.simulate_bonus_ev("single1", num_sims=20_000)
+    _coll = sum(int(b) in set(m) for b, m in zip(_rec.bonus, _rec.mains))
+    report("EV sim illegal bonus / era-wrong PB range",
+           _coll > 0 or _rec.pb_high != 15,
+           f"bonus-in-mains={_coll}/20000={_coll/20000:.4f}, PB sampler high={_rec.pb_high} (exclusive; 11 means 1-10)")
+
 print("\n==== SUMMARY ====")
 print(f"{sum(1 for _,ok,_ in RESULTS if ok)}/{len(RESULTS)} probes confirmed")
