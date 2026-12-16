@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 
+import lotto_wheels
 from lotto_wheels import (
     WHEELS,
     bandit_recommendation,
@@ -79,6 +80,13 @@ class TestWheels:
 
 
 class TestCheckWheel:
+    @pytest.fixture(autouse=True)
+    def _no_live_db(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # C4b: check_wheel resolves the draw date via load_draws(); stub it
+        # so these scoring tests never open the live DB (write-capable
+        # engine connection). Scoring assertions are unaffected.
+        monkeypatch.setattr(lotto_wheels, "load_draws", lambda *a, **k: [])
+
     def test_unknown_wheel_exits(self) -> None:
         with pytest.raises(SystemExit):
             check_wheel("nonexistent", "1,2,3,4,5,6", 3)

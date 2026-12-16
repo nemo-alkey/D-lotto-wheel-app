@@ -23,6 +23,8 @@ VALID = ("2026-10-10", [1, 2, 3, 4, 5, 40], 39, 14)
 @pytest.fixture
 def tmp_db(monkeypatch: pytest.MonkeyPatch, tmp_path):
     eng = database_engine.create_engine(f"sqlite:///{tmp_path / 'c4_test.db'}")
+    # C4b sentinel: the engine must point inside the pytest tmp dir.
+    assert str(tmp_path) in str(eng.url)
     monkeypatch.setattr(database, "get_engine", lambda: eng)
     database.initialize_database()
     yield eng

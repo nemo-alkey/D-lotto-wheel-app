@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -40,6 +41,20 @@ def _reset_rate_limiter() -> Iterator[None]:
     yield
 
 
+@pytest.fixture
+def db_copy(tmp_path: Path) -> str:
+    """C4b: health-check units run against a COPY of lotto.db, never live.
+
+    monitoring.health opens plain (write-capable) sqlite3 connections, so
+    the unit tests must not hand it the live path.
+    """
+    import shutil
+
+    dest = tmp_path / "health_copy.db"
+    shutil.copy2(DB_PATH, dest)
+    return str(dest)
+
+
 # ---------------------------------------------------------------------------
 # /health
 # ---------------------------------------------------------------------------
@@ -63,16 +78,16 @@ def test_health_payload_shape(client: TestClient) -> None:
     assert checks["database"] == "ok"
 
 
-def test_health_503_on_database_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_health_503_on_database_failure(monkeypatch: pytest.MonkeyPatch, db_copy: str) -> None:
     monkeypatch.setattr(health_checks, "check_database", lambda path: "fail: connection timeout")
-    result = health_checks.run_all_checks(DB_PATH, "redis://localhost:6379", "2.0.0")
+    result = health_checks.run_all_checks(db_copy, "redis://localhost:6379", "2.0.0")
     assert result["status"] == "unhealthy"
     assert result["http_status"] == 503
 
 
-def test_health_warn_levels(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_health_warn_levels(monkeypatch: pytest.MonkeyPatch, db_copy: str) -> None:
     monkeypatch.setattr(health_checks, "check_redis", lambda url: "fail: connection refused")
-    result = health_checks.run_all_checks(DB_PATH, "redis://localhost:6379", "2.0.0")
+    result = health_checks.run_all_checks(db_copy, "redis://localhost:6379", "2.0.0")
     # Redis failure degrades but does not 503 (in-memory fallback exists).
     assert result["status"] == "degraded"
     assert result["http_status"] == 200
@@ -176,8 +191,8 @@ def test_disk_and_memory_checks_return_status_strings() -> None:
     assert health_checks.check_memory().startswith(("ok", "warn", "fail"))
 
 
-def test_last_draw_age_numeric_or_none() -> None:
-    age = health_checks.last_draw_age_hours(DB_PATH)
+def test_last_draw_age_numeric_or_none(db_copy: str) -> None:
+    age = health_checks.last_draw_age_hours(db_copy)
     assert age is None or age >= 0
 
 

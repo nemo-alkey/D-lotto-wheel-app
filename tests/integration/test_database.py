@@ -2,7 +2,8 @@
 
 Covers update_draws.py insert/exists helpers against an in-memory SQLite
 schema, the real lotto.db schema (read-only), pos_neg_tracker persistence
-against a temp file DB, and the SQLAlchemy fetch helpers in database.py.
+against a temp file DB, and the SQLAlchemy fetch helpers in database.py
+against a TEMP database (C4b: this module must never write the live DB).
 """
 
 from __future__ import annotations
@@ -10,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-import unittest
 from pathlib import Path
 from typing import cast
 
@@ -21,8 +21,23 @@ from database import fetch_all_draws, fetch_recent_draws
 
 pytestmark = pytest.mark.integration
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LOTTO_DB = DB_PATH
+
+
+@pytest.fixture(autouse=True)
+def _no_live_db_writes(live_db_write_guard):
+    """C4b: no test in this module may open the live DB for write."""
+
+
+def test_guard_blocks_write_capable_live_open() -> None:
+    """The C4b guard itself: a write-capable open of the live DB must raise.
+
+    The guard intercepts BEFORE any real connection, so this test never
+    actually opens data/lotto.db for write.
+    """
+    with pytest.raises(AssertionError, match="C4b guard"):
+        sqlite3.connect(LOTTO_DB)
+
 
 DRAW = {
     "draw_date": "2024-01-01",
@@ -132,40 +147,40 @@ class TestPosNegPersistence:
 
 
 # ---------------------------------------------------------------------------
-# database.py SQLAlchemy fetch helpers (read-only against lotto.db)
+# database.py SQLAlchemy fetch helpers (TEMP database — C4b isolation)
 # ---------------------------------------------------------------------------
 
 
-class TestFetchDraws(unittest.TestCase):
-    """Fetch-draw helpers return rows from the real database."""
+class TestFetchDraws:
+    """Fetch-draw helpers against a TEMP database (C4b: never the live DB).
 
-    def setUp(self) -> None:
-        """Insert a test draw so fetch_all_draws() has data."""
-        import sqlite3
+    The previous version inserted a test draw into data/lotto.db in setUp
+    and deleted it in tearDown, mutating the live database file.
+    """
 
-        from update_draws import insert_draw
+    # Sentinel date: NOT present in the live DB, so its presence in the
+    # results proves the helpers read the temp database.
+    MARKER_DATE = "2026-01-01"
 
-        self.conn = sqlite3.connect(os.path.join(PROJECT_ROOT, "data", "lotto.db"), timeout=5)
-        draw_data = {
-            "draw_date": "2026-01-01",
-            "numbers": [1, 2, 3, 4, 5, 6],
-            "bonus": 40,
-            "powerball": 4,
-        }
-        insert_draw(self.conn, draw_data)
-        self.conn.commit()
+    @pytest.fixture(autouse=True)
+    def _temp_db(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        import database
+        import database_engine
 
-    def tearDown(self) -> None:
-        """Remove the test draw."""
-        self.conn.execute("DELETE FROM draws WHERE draw_date = ?", ("2026-01-01",))
-        self.conn.commit()
-        self.conn.close()
+        eng = database_engine.create_engine(f"sqlite:///{tmp_path / 'fetch_draws.db'}")
+        monkeypatch.setattr(database, "get_engine", lambda: eng)
+        database.initialize_database()
+        assert database.insert_draw(self.MARKER_DATE, [1, 2, 3, 4, 5, 6], 40, 4) == 1
+        yield
+        eng.dispose()
 
     def test_fetch_all_draws(self) -> None:
         rows = fetch_all_draws()
         assert len(rows) >= 1
+        assert any(r["draw_date"] == self.MARKER_DATE for r in rows)
 
     def test_fetch_recent_draws(self) -> None:
         rows = fetch_recent_draws(limit=10)
         assert len(rows) >= 1
         assert len(rows) <= 10
+        assert any(r["draw_date"] == self.MARKER_DATE for r in rows)
