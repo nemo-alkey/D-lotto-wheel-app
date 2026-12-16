@@ -16,7 +16,6 @@ from unittest.mock import patch
 import pytest
 
 from lotto_wheels import (
-    DIVISIONS,
     WHEELS,
     bandit_recommendation,
     bayesian_posterior,
@@ -72,40 +71,6 @@ class TestWheels:
         assert len(wheels["double"][0]) == 30
         assert len(wheels["five-if-six"][0]) == 22
         assert len(wheels["jackpot7"][0]) == 7
-
-
-# =========================================================================
-# Division constants
-# =========================================================================
-
-
-class TestDivisions:
-    def test_seven_divisions(self) -> None:
-        assert len(DIVISIONS) == 7
-
-    def test_first_division_is_jackpot(self) -> None:
-        label, main, pb, prize = DIVISIONS[0]
-        assert "6+PB" in label
-        assert main == 6
-        assert pb is True
-        assert prize == 1_000_000
-
-    def test_last_division_is_div7(self) -> None:
-        label, main, pb, prize = DIVISIONS[6]
-        assert "3" in label
-        assert main == 3
-        assert pb is False
-        assert prize == 20
-
-    def test_divisions_ordered_highest_first(self) -> None:
-        for i in range(len(DIVISIONS) - 1):
-            main_i = DIVISIONS[i][1]
-            main_next = DIVISIONS[i + 1][1]
-            assert main_i >= main_next, f"Div {i} ({main_i}) < Div {i+1} ({main_next})"
-
-    def test_all_prizes_positive(self) -> None:
-        for label, _, _, prize in DIVISIONS:
-            assert prize > 0, f"{label}: prize must be positive"
 
 
 # =========================================================================

@@ -138,11 +138,13 @@ def test_check_wheel_accepts_current_maximum(monkeypatch: pytest.MonkeyPatch) ->
     import prize_calculator
 
     monkeypatch.setattr(lotto_wheels, "load_draws", lambda: [])
-    monkeypatch.setattr(
-        prize_calculator,
-        "get_prize_for_matches",
-        lambda *_args, **_kwargs: {"total_prize": 0.0, "is_estimated": True},
-    )
+    # C2b: the stub must return the official division fields, because
+    # check_wheel now scores via score_wheel -> resolve_divisions.
+    def _stub_prize(m, b, p, draw_date=None):
+        ld, pd = prize_calculator.resolve_divisions(m, b, p, draw_date=draw_date)
+        return {"total_prize": 0.0, "is_estimated": True, "main_division": ld, "pb_division": pd}
+
+    monkeypatch.setattr(prize_calculator, "get_prize_for_matches", _stub_prize)
     lotto_wheels.check_wheel("single1", "1,2,3,4,5,6", POWERBALL_MAX_NEW)
 
 

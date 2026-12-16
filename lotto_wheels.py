@@ -31,27 +31,12 @@ from database_engine import get_engine
 # wheel is sourced from the exhaustively verified System #88 in this library.
 from bluskov_wheel_library import DOUBLE_4IF4_10
 
-# ---------- Division payouts (NZ Lotto Powerball estimates) ----------
-DIVISIONS = [
-    ("Div 1 (6+PB)", 6, True, 1_000_000),
-    ("Div 2 (5+PB)", 5, True, 30_000),
-    ("Div 3 (5)", 5, False, 1_000),
-    ("Div 4 (4+PB)", 4, True, 100),
-    ("Div 5 (4)", 4, False, 60),
-    ("Div 6 (3+PB)", 3, True, 40),
-    ("Div 7 (3)", 3, False, 20),
-]
-"""Each entry: (label, exact_main_matches, pb_must_match, prize_estimate).
-A ticket qualifies for exactly one division -- the highest it satisfies.
-'pb_must_match=True' means the powerball must hit; 'False' means it must NOT hit."""
-
-# DEPRECATED (C2 fix, audit 2026-12-15): this private table mis-models NZ
-# Lotto — it has no "6 main without PB" tier (an exact 6-match with a PB miss
-# scored $0) and treats the PB as a division qualifier instead of a separate
-# prize component. Kept only for backward compatibility with legacy consumers
-# (alert.py, api.py). Do NOT use it for scoring: use
-# prize_calculator.resolve_divisions / get_prize_for_matches (official rules,
-# era-aware), as check_wheel / score_wheel / check_all_wheels now do.
+# ---------- Division payouts ----------
+# C2b (audit 2026-12-15): the private DIVISIONS table was REMOVED. It
+# mis-modelled NZ Lotto (no "6 main without PB" tier, PB as a division
+# qualifier, no bonus/era handling). All scoring now uses the official
+# prize_calculator.resolve_divisions / get_prize_for_matches via
+# lotto_wheels.score_wheel (CLI, API /check, and alert.py alike).
 
 # ---------- 1. Database connection and data loading ----------
 from config.settings import DB_PATH
@@ -524,6 +509,7 @@ def score_wheel(
     draw_pb: int,
     draw_bonus: int | None = None,
     draw_date: str | None = None,
+    ticket_cost: float = 1.50,
 ) -> dict[str, Any]:
     """Score a preset wheel against a draw using the official division rules.
 
@@ -548,6 +534,8 @@ def score_wheel(
     draw_date : str, optional
         Draw date (YYYY-MM-DD) selecting the rule era for divisions/prizes.
         None means the rules currently in force.
+    ticket_cost : float, optional
+        Cost per line for the net/ROI computation (default $1.50).
 
     Returns
     -------
@@ -570,7 +558,7 @@ def score_wheel(
     draw_set = set(draw_nums)
     pb_hit = wheel_pb == draw_pb
     n_tickets = len(tickets)
-    cost = n_tickets * 1.50
+    cost = n_tickets * ticket_cost
 
     pool: set[int] = set()
     for t in tickets:
@@ -770,7 +758,7 @@ def check_all_wheels(
         Each dict: Wheel, Tickets, Pool, Pool Overlap, Wheel PB,
         Winning Tickets, Total Prize, Division Breakdown.
     """
-    from prize_calculator import get_prize_for_matches, resolve_divisions
+    from prize_calculator import FALLBACK_LOTTO, get_prize_for_matches, resolve_divisions
 
     draw_set = set(draw_nums)
     results = []
@@ -798,16 +786,7 @@ def check_all_wheels(
                     info = get_prize_for_matches(matches, ticket_bonus, pb_hit, draw_date=draw_date)
                     prize = info["total_prize"]
                 except Exception:
-                    fb = {
-                        1: 1_000_000,
-                        2: 30_000,
-                        3: 1_000,
-                        4: 100,
-                        5: 60,
-                        6: 40,
-                        7: 20,
-                    }
-                    prize = fb.get(lotto_div, 0)
+                    prize = FALLBACK_LOTTO.get(lotto_div, 0)
                 total_prize += prize
 
                 upgraded = ticket_bonus and lotto_div in (2, 4, 6)

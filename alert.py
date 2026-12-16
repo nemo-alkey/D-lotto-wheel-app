@@ -49,47 +49,41 @@ import sys
 from email.message import EmailMessage
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lotto_wheels import DIVISIONS, WHEELS, load_draws
+from lotto_wheels import WHEELS, load_draws, score_wheel
 from powerball_rules import POWERBALL_MAX_NEW
 
 # ---------------------------------------------------------------------------
-# Scoring
+# Scoring — official division rules (C2b, audit 2026-12-15)
 # ---------------------------------------------------------------------------
+# The previous private DIVISIONS scoring (score_ticket / check_wheel) had no
+# "6 main without PB" tier (an exact jackpot match alerted as $0 when the PB
+# missed), mislabelled 5+PB as Div 2, and ignored the bonus ball and rule era.
+# Scoring now goes through lotto_wheels.score_wheel ->
+# prize_calculator.get_prize_for_matches / resolve_divisions — the same
+# official, era-aware model as the CLI and the API.
 
 
-def score_ticket(
-    ticket_nums: list[int] | tuple[int, ...],
-    wheel_pb: int,
+def check_draw(
     draw_nums: list[int],
     draw_pb: int,
-) -> int | None:
-    """Return division index if the ticket wins, else None.
+    draw_date: str,
+    draw_bonus: int | None = None,
+) -> list[tuple[str, dict]]:
+    """Run all wheels against a draw with official scoring.
 
-    A ticket qualifies for exactly one division — the highest it satisfies.
+    Returns a list of (wheel_name, score_wheel result dict). ``draw_date``
+    selects the rule era ("Custom" or empty means the current rules);
+    ``draw_bonus`` enables bonus-upgrade divisions (Div 2/4/6, and
+    post-2026-09-16 Div 8) when given.
     """
-    matches = len(set(ticket_nums) & set(draw_nums))
-    pb_hit = wheel_pb == draw_pb
-    for idx, (_, main_needed, pb_must_match, _) in enumerate(DIVISIONS):
-        if matches == main_needed and pb_hit == pb_must_match:
-            return idx
-    return None
-
-
-def check_wheel(
-    name: str,
-    tickets: list[tuple[int, ...]],
-    wheel_pb: int,
-    draw_nums: list[int],
-    draw_pb: int,
-) -> tuple[list[int], int]:
-    """Check all tickets in a wheel. Returns (div_counts, total_prize)."""
-    div_counts = [0] * len(DIVISIONS)
-    for ticket in tickets:
-        idx = score_ticket(ticket, wheel_pb, draw_nums, draw_pb)
-        if idx is not None:
-            div_counts[idx] += 1
-    total_prize = sum(div_counts[i] * DIVISIONS[i][3] for i in range(len(DIVISIONS)))
-    return div_counts, total_prize
+    era_date = draw_date if draw_date and draw_date != "Custom" else None
+    results = []
+    for name in WHEELS:
+        result = score_wheel(
+            name, draw_nums, draw_pb, draw_bonus=draw_bonus, draw_date=era_date
+        )
+        results.append((name, result))
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -98,7 +92,7 @@ def check_wheel(
 
 
 def build_message(
-    results: list[tuple[str, list[int], int]],
+    results: list[tuple[str, dict]],
     draw_nums: list[int],
     draw_pb: int,
     draw_date: str,
@@ -116,18 +110,17 @@ def build_message(
 
     any_win = False
     grand_total = 0
-    for name, div_counts, total_prize in results:
+    for name, result in results:
         lines.append(f"  [{name}]")
+        total_prize = result["total_prize"]
         if total_prize > 0:
             any_win = True
             grand_total += total_prize
-            for i, count in enumerate(div_counts):
-                if count > 0:
-                    label, _, _, prize = DIVISIONS[i]
-                    subtotal = count * prize
-                    lines.append(
-                        f"         {label}: {count} × ${prize:>6,.0f} = ${subtotal:>8,.0f}"
-                    )
+            for d in result["divisions"]:
+                lines.append(
+                    f"         {d['division']}: {d['winners']} × "
+                    f"${d['prize_per_ticket']:>6,.0f} = ${d['total']:>8,.0f}"
+                )
             lines.append("         ─────────────────────────────────")
             lines.append(f"         Total: ${total_prize:>8,.0f}")
         else:
@@ -217,17 +210,6 @@ def send_sms(recipient: str, message: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def check_draw(
-    draw_nums: list[int], draw_pb: int, draw_date: str
-) -> list[tuple[str, list[int], int]]:
-    """Run all wheels against a draw and return results list."""
-    results = []
-    for name, (tickets, wheel_pb) in WHEELS.items():
-        div_counts, total_prize = check_wheel(name, tickets, wheel_pb, draw_nums, draw_pb)
-        results.append((name, div_counts, total_prize))
-    return results
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Check the latest draw against all wheels and send alerts.",
@@ -281,6 +263,7 @@ def main() -> None:
             sys.exit(1)
         draw_pb = args.pb
         draw_date = "Custom"
+        draw_bonus = None
     else:
         draws = load_draws()
         if not draws:
@@ -289,8 +272,8 @@ def main() -> None:
         draw_nums, draw_pb, draw_bonus, draw_date = draws[-1]
 
     # --- Check ---
-    results = check_draw(draw_nums, draw_pb, draw_date)
-    total_all = sum(r[2] for r in results)
+    results = check_draw(draw_nums, draw_pb, draw_date, draw_bonus=draw_bonus)
+    total_all = sum(r[1]["total_prize"] for r in results)
 
     if total_all > 0:
         subject = f"Lotto Alert: ${total_all:,.0f} won!"
