@@ -15,6 +15,9 @@ import logging
 import random
 import sqlite3
 from collections import Counter
+from numbers import Integral
+
+from powerball_rules import LOTTO_POOL_SIZE
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +79,9 @@ def generate_abbreviated_wheel(
             cost of slightly reduced trigger-combo coverage per ticket.
         prefer_numbers: Optional list of numbers that MUST be included in the
             pool.  If the user's input is missing any of these, they are
-            appended automatically.
+            appended automatically. No user number is ever silently dropped:
+            if the extended pool exceeds 20 numbers, the honest heuristic
+            path (>20) is used instead of an arbitrary trim (B1/M4 fix).
         include_numbers: Numbers that MUST appear in the pool (added to the
             user-supplied list before validation).
         exclude_numbers: Numbers that are STRIPPED from the pool before
@@ -87,12 +92,25 @@ def generate_abbreviated_wheel(
             before the greedy cover (Albert's central-90% rule). The greedy
             loop then naturally picks in-range alternatives instead. Not
             applied to full (6-if-Y) wheels, where filtering would void the
-            exhaustive guarantee.
+            exhaustive guarantee. If any trigger combination ends up
+            uncovered (sum_range, max_bonus_coverage or the ticket cap), the
+            returned description carries an EXPLICIT partial-coverage
+            warning — the guarantee is never silently dropped (B1/M4 fix).
         verbose: Print progress info to stderr.
 
     Returns:
         (list of 6-number ticket tuples, guarantee description string).
+
+    Raises:
+        ValueError: If the pool contains non-integers or numbers outside
+            1..LOTTO_POOL_SIZE, or the guarantee string is invalid.
     """
+    # --- B1 (M4): validate the base pool at entry ---
+    for n in numbers:
+        if isinstance(n, bool) or not isinstance(n, Integral):
+            raise ValueError(f"pool numbers must be integers, got {n!r}")
+        if not 1 <= n <= LOTTO_POOL_SIZE:
+            raise ValueError(f"pool number {n} out of range 1-{LOTTO_POOL_SIZE}")
     nums = sorted(set(numbers))
     # Apply include/exclude filters
     if include_numbers:
@@ -135,18 +153,13 @@ def generate_abbreviated_wheel(
         prefs = sorted({pn for pn in prefer_numbers if 1 <= pn <= 40})
         missing = [pn for pn in prefs if pn not in nums]
         if missing:
-            # Append missing preferred numbers; if pool gets too large,
-            # remove the lowest-frequency non-preferred numbers from the tail
-            extended = nums + missing
-            if len(extended) > 20:
-                # Keep preferred + top-frequency non-preferred
-                non_pref = [n for n in nums if n not in prefs]
-                keep = len(non_pref) - (len(extended) - 20)
-                if keep < 0:
-                    keep = 0
-                nums = sorted(prefs + non_pref[:keep])
-            else:
-                nums = sorted(extended)
+            # B1 (M4) fix: append missing preferred numbers and KEEP EVERY
+            # NUMBER. The old code silently trimmed the smallest non-preferred
+            # numbers while claiming "lowest-frequency" trimming (no frequency
+            # data is available here). An extended pool >20 now routes to the
+            # heuristic path below, which is explicitly labelled as having no
+            # covering guarantee — honest, and no user number is lost.
+            nums = sorted(set(nums) | set(prefs))
             pool_size = len(nums)
             desc = _guarantee_description(guarantee, pool_size)
 
@@ -235,6 +248,11 @@ def generate_abbreviated_wheel(
                 continue
             new = cov & uncovered
             count = len(new)
+            # B1 (M4): a ticket covering zero new triggers never helps the
+            # cover — selecting it (possible under max_bonus_coverage scoring)
+            # wasted a slot and triggered the silent early-stop.
+            if count == 0:
+                continue
 
             # Bonus-coverage bonus: each new distinct number adds a small
             # weight so the algorithm prefers expanding the number pool
@@ -269,10 +287,18 @@ def generate_abbreviated_wheel(
             f"covering {n_covered}/{n_triggers} combos"
         )
 
-    if uncovered and len(selected_tickets) >= max_tickets:
+    # B1 (M4): ALWAYS warn when any trigger is uncovered — regardless of the
+    # cause (ticket cap, sum_range filtering, max_bonus_coverage early-stop).
+    # The stated guarantee does not hold for uncovered combinations.
+    if uncovered:
+        if len(selected_tickets) >= max_tickets:
+            reason = "max_tickets cap reached — increase max_tickets or use fewer numbers"
+        else:
+            reason = "candidate filtering/selection left these triggers uncoverable"
         desc += (
-            f" ({n_covered}/{n_triggers} combos covered; "
-            f"increase max_tickets or use fewer numbers for full coverage)"
+            f" WARNING: partial coverage — {n_covered}/{n_triggers} combos covered, "
+            f"{len(uncovered)} uncovered ({reason}). "
+            f"The stated guarantee does NOT hold for the uncovered combinations."
         )
 
     return selected_tickets, desc
@@ -344,7 +370,15 @@ def _heuristic_wheel(
     if verbose:
         print(f"  Heuristic: generated {len(result)} tickets " f"(pool size {pool_size})")
 
-    return result, desc + f" ({len(result)} tickets via heuristic)."
+    # B1 (M4): heuristic wheels have NO verified covering guarantee — never
+    # reuse the guarantee sentence (aligns with C1's verified-claims approach).
+    heuristic_desc = (
+        f"Heuristic wheel for {pool_size} numbers: {len(result)} tickets "
+        f"(requested {win_match} if {trigger_match}). "
+        f"No covering guarantee is claimed or verified for heuristic wheels; "
+        f"use a pool of 20 or fewer numbers for a verified greedy cover."
+    )
+    return result, heuristic_desc
 
 
 # ---------------------------------------------------------------------------

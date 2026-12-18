@@ -68,6 +68,7 @@ PB_USAGE_PENALTY = 0.60  # Multiplicative penalty per prior usage of a Powerball
 MAX_OVERLAP_MAIN = 2  # Maximum allowed shared main numbers with any previous line
 MAX_SAME_POWERBALL = 2  # Maximum number of times a Powerball value may appear
 MAX_RESAMPLE_TRIES = 300  # Maximum attempts to find a valid line before fallback
+FALLBACK_RESAMPLE_TRIES = 1000  # B1 (M5): the fallback gets its own bounded budget
 
 
 # =========================
@@ -252,25 +253,59 @@ def generate_ticket(
             break  # Exit resampling loop
 
         # -----------------------------------------
-        # Absolute fallback (extremely rare)
+        # Absolute fallback (extremely rare) — B1 (M5) fix: the fallback must
+        # obey the SAME hard constraints as the normal path (overlap/PB caps,
+        # block ranges, sum range). It rejection-samples from the base
+        # distribution with its own bounded budget and NEVER emits a
+        # violating ticket; if the constraints are unsatisfiable it raises
+        # explicitly instead.
         # -----------------------------------------
 
         if chosen_main is None or chosen_pb is None:  # If no valid candidate found
-            chosen_main = sorted(
-                np.random.choice(
-                    np.arange(1, NUM_MAIN_NUMBERS + 1),
-                    size=NUM_PER_LINE,
-                    replace=False,
-                    p=base_main_prob,  # Sample directly from learned distribution
+            for _ in range(FALLBACK_RESAMPLE_TRIES):
+                cand_main = sorted(
+                    np.random.choice(
+                        np.arange(1, NUM_MAIN_NUMBERS + 1),
+                        size=NUM_PER_LINE,
+                        replace=False,
+                        p=base_main_prob,
+                    )
                 )
-            )
+                cand_pb = int(
+                    np.random.choice(
+                        np.arange(1, NUM_POWERBALLS + 1),
+                        p=base_pb_prob,
+                    )
+                )
 
-            chosen_pb = int(
-                np.random.choice(
-                    np.arange(1, NUM_POWERBALLS + 1),
-                    p=base_pb_prob,  # Sample directly from learned distribution
+                if pb_usage[cand_pb - 1] >= MAX_SAME_POWERBALL:
+                    continue
+                if any(
+                    _overlap_count(cand_main, prev["line"]) > MAX_OVERLAP_MAIN
+                    for prev in ticket
+                ):
+                    continue
+                if block_ranges is not None and not validate_positional_ranges(
+                    cand_main, block_ranges, min_positions=4
+                ):
+                    continue
+                if dynamic_sum_range_tuple is not None:
+                    min_sum, max_sum = dynamic_sum_range_tuple
+                    if not (min_sum <= sum(cand_main) <= max_sum):
+                        continue
+
+                chosen_main = cand_main
+                chosen_pb = cand_pb
+                break
+
+            if chosen_main is None or chosen_pb is None:
+                raise RuntimeError(
+                    "generate_ticket: no line satisfies the hard constraints "
+                    f"(overlap<={MAX_OVERLAP_MAIN}, PB cap<={MAX_SAME_POWERBALL}, "
+                    "block/sum ranges) after "
+                    f"{MAX_RESAMPLE_TRIES}+{FALLBACK_RESAMPLE_TRIES} attempts. "
+                    "Relax the constraints; a violating ticket is never emitted."
                 )
-            )
 
         # -----------------------------------------
         # Commit accepted line

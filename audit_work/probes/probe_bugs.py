@@ -46,16 +46,28 @@ nf = Counter(n for t in DOUBLE_4IF4_10 for n in t)
 pf = Counter(tuple(sorted(p)) for t in DOUBLE_4IF4_10 for p in itertools.combinations(t, 2))
 report("Bluskov #88 balance (18/10)", set(nf.values()) == {18} and set(pf.values()) == {10},
        f"number_freq set={set(nf.values())}, pair_freq set={set(pf.values())}")
-t = substitute_numbers(DOUBLE_4IF4_10, [3, 7, 12, 14, 18, 22, 29, 33, 40, 46])
-report("substitute_numbers accepts 46 (>40)", any(46 in x for x in t), f"first ticket={t[0]}")
-t = substitute_numbers(DOUBLE_4IF4_10, [5]*10)
-report("substitute_numbers accepts duplicates", any(len(set(x)) < 6 for x in t), f"first ticket={t[0]}")
+# B1 (M11): invalid user numbers now raise ValueError — explicit rejection
+# is the fixed behavior (not-repro).
+try:
+    t = substitute_numbers(DOUBLE_4IF4_10, [3, 7, 12, 14, 18, 22, 29, 33, 40, 46])
+    report("substitute_numbers accepts 46 (>40)", any(46 in x for x in t), f"first ticket={t[0]}")
+except ValueError as e:
+    report("substitute_numbers accepts 46 (>40)", False, f"rejected: {e}")
+try:
+    t = substitute_numbers(DOUBLE_4IF4_10, [5]*10)
+    report("substitute_numbers accepts duplicates", any(len(set(x)) < 6 for x in t), f"first ticket={t[0]}")
+except ValueError as e:
+    report("substitute_numbers accepts duplicates", False, f"rejected: {e}")
 
 # ============ 2. wheel_generator logic bugs ============
 from wheel_generator import generate_abbreviated_wheel
-tk, desc = generate_abbreviated_wheel([0, 41, 42, 43, 44, 45, 46], "4 if 4")
-report("wheel_generator accepts out-of-range pool", bool(tk) and any(n < 1 or n > 40 for t in tk for n in t),
-       f"first ticket={tk[0] if tk else None}")
+# B1 (M4): out-of-range pools now raise ValueError at entry.
+try:
+    tk, desc = generate_abbreviated_wheel([0, 41, 42, 43, 44, 45, 46], "4 if 4")
+    report("wheel_generator accepts out-of-range pool", bool(tk) and any(n < 1 or n > 40 for t in tk for n in t),
+           f"first ticket={tk[0] if tk else None}")
+except ValueError as e:
+    report("wheel_generator accepts out-of-range pool", False, f"rejected at entry: {e}")
 pool = list(range(1, 11))
 tk, desc = generate_abbreviated_wheel(pool, "4 if 4", sum_range=(30, 36))
 ts = [set(t) for t in tk]

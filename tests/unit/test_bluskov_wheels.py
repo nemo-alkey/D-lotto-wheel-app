@@ -68,12 +68,15 @@ class TestSystem88Guarantee:
 
 class TestSubstituteNumbers:
     def test_maps_generic_indices_onto_user_numbers(self) -> None:
-        user = [3, 7, 12, 14, 18, 22, 29, 33, 40, 46]
+        # B1 (M11): the previous version of this test used 46 (>40), encoding
+        # the invalid-input bug. Valid distinct numbers 1..40 now; the mapping
+        # assertion itself is unchanged in structure.
+        user = [3, 7, 12, 14, 18, 22, 29, 33, 38, 40]
         tickets = substitute_numbers(DOUBLE_4IF4_10, user)
 
         assert len(tickets) == 30
         # First generic ticket is [1, 2, 3, 4, 5, 10]
-        assert tickets[0] == [3, 7, 12, 14, 18, 46]
+        assert tickets[0] == [3, 7, 12, 14, 18, 40]
         for original, mapped in zip(DOUBLE_4IF4_10, tickets, strict=False):
             assert mapped == [user[pos - 1] for pos in original]
 
@@ -86,6 +89,24 @@ class TestSubstituteNumbers:
     def test_empty_wheel_raises(self) -> None:
         with pytest.raises(ValueError):
             substitute_numbers(DOUBLE_4IF4_11, list(range(1, 12)))
+
+    def test_out_of_range_user_number_raises(self) -> None:
+        """B1 (M11): 46 (> LOTTO_POOL_SIZE) must be rejected."""
+        with pytest.raises(ValueError, match="out of range"):
+            substitute_numbers(DOUBLE_4IF4_10, [3, 7, 12, 14, 18, 22, 29, 33, 40, 46])
+        with pytest.raises(ValueError, match="out of range"):
+            substitute_numbers(DOUBLE_4IF4_10, [0, 7, 12, 14, 18, 22, 29, 33, 38, 40])
+
+    def test_duplicate_user_numbers_raise(self) -> None:
+        """B1 (M11): duplicates produce invalid tickets and must be rejected."""
+        with pytest.raises(ValueError, match="distinct"):
+            substitute_numbers(DOUBLE_4IF4_10, [5] * 10)
+        with pytest.raises(ValueError, match="distinct"):
+            substitute_numbers(DOUBLE_4IF4_10, [3, 7, 12, 14, 18, 22, 29, 33, 40, 40])
+
+    def test_non_integer_user_numbers_raise(self) -> None:
+        with pytest.raises(ValueError, match="integers"):
+            substitute_numbers(DOUBLE_4IF4_10, [3, 7, 12, 14, 18, 22, 29, 33, 40, "46"])
 
 
 class TestGetOptimalWheel:

@@ -26,7 +26,10 @@ when using the exact published combinations from Bluskov's book.
 from __future__ import annotations
 
 from collections import Counter
+from numbers import Integral
 from typing import Any
+
+from powerball_rules import LOTTO_POOL_SIZE
 
 #: Source for all systems in this library. Systems are indexed by number
 #: (e.g., System #89); page numbers vary by edition, so locate each system
@@ -306,8 +309,14 @@ def substitute_numbers(
 
     Example:
         >>> wheel = DOUBLE_4IF4_10
-        >>> my_nums = [3, 7, 12, 14, 18, 22, 29, 33, 40, 46]
+        >>> my_nums = [3, 7, 12, 14, 18, 22, 29, 33, 38, 40]
         >>> tickets = substitute_numbers(wheel, my_nums)
+
+    Raises:
+        ValueError: If the wheel is empty, the length does not match the
+            wheel's pool size, or the user numbers are not distinct integers
+            in 1..LOTTO_POOL_SIZE (B1/M11 fix — 46 and duplicates were
+            previously accepted, producing invalid tickets).
     """
     if not wheel:
         raise ValueError("Wheel is empty. Have you filled in the combinations?")
@@ -315,6 +324,14 @@ def substitute_numbers(
     pool_size = max(max(ticket) for ticket in wheel)
     if len(user_numbers) != pool_size:
         raise ValueError(f"Wheel requires {pool_size} numbers, but {len(user_numbers)} provided.")
+
+    if len(set(user_numbers)) != pool_size:
+        raise ValueError("user_numbers must be distinct (duplicates produce invalid tickets).")
+    for n in user_numbers:
+        if isinstance(n, bool) or not isinstance(n, Integral):
+            raise ValueError(f"user_numbers must be integers, got {n!r}")
+        if not 1 <= n <= LOTTO_POOL_SIZE:
+            raise ValueError(f"user number {n} out of range 1-{LOTTO_POOL_SIZE}")
 
     # Map 1-indexed wheel positions to 0-indexed user_numbers
     return [[user_numbers[pos - 1] for pos in ticket] for ticket in wheel]
@@ -390,7 +407,7 @@ if __name__ == "__main__":
     print(f"\nSystem #88 valid: {valid}")
 
     # Demo substitution
-    my_numbers = [3, 7, 12, 14, 18, 22, 29, 33, 40, 46]
+    my_numbers = [3, 7, 12, 14, 18, 22, 29, 33, 38, 40]
     my_tickets = substitute_numbers(DOUBLE_4IF4_10, my_numbers)
     print("\nFirst 3 tickets with your numbers:")
     for t in my_tickets[:3]:

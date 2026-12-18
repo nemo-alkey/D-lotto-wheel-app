@@ -115,11 +115,26 @@ def block_analysis(
 
 
 def sum_range(draws: list[tuple[list[int], int, int, str]], last_n: int = 30) -> tuple[int, int]:
+    """Trimmed (min, max) ticket-sum range of the recent draws.
+
+    B1 (M9) fix: the trim uses len(recent), not last_n, and when there are
+    too few draws to trim (empty history or len <= 2*trim) the function
+    returns the FULL theoretical sum range — an explicit, documented default
+    — instead of crashing with ValueError on an empty slice.
+    """
+    from powerball_rules import LOTTO_NUMBERS_PER_DRAW, LOTTO_POOL_SIZE
+
+    k, n = LOTTO_NUMBERS_PER_DRAW, LOTTO_POOL_SIZE
+    full_range = (sum(range(1, k + 1)), sum(range(n - k + 1, n + 1)))  # (21, 225)
+
     recent = draws[-last_n:]
-    sums = [sum(nums) for nums, _, _, _ in recent]
-    sums.sort()
-    # remove lowest and highest 10% (trim extremes)
-    trim = max(1, int(last_n * 0.1))
+    if not recent:
+        return full_range
+    sums = sorted(sum(nums) for nums, _, _, _ in recent)
+    # remove lowest and highest 10% (trim extremes) — based on ACTUAL count
+    trim = max(1, int(len(recent) * 0.1))
+    if len(sums) <= 2 * trim:
+        return full_range
     trimmed = sums[trim:-trim]
     return min(trimmed), max(trimmed)
 
