@@ -140,14 +140,23 @@ def sum_range(draws: list[tuple[list[int], int, int, str]], last_n: int = 30) ->
 
 
 def numerical_attraction(draws: list[tuple[list[int], int, int, str]], last_n: int = 30) -> float:
+    """Fraction of recent draws containing an adjacent (diff <= 2) pair.
+
+    B2 (M9): denominator is len(recent), not last_n (5/5 adjacent draws is
+    1.0, not 0.167); empty history returns 0.0; numbers are sorted so
+    adjacency does not depend on input order.
+    """
     recent = draws[-last_n:]
+    if not recent:
+        return 0.0
     count_with_adjacent = 0
     for nums, _, _, _ in recent:
-        for i in range(len(nums) - 1):
-            if nums[i + 1] - nums[i] <= 2:
+        s = sorted(nums)
+        for i in range(len(s) - 1):
+            if s[i + 1] - s[i] <= 2:
                 count_with_adjacent += 1
                 break
-    return count_with_adjacent / last_n
+    return count_with_adjacent / len(recent)
 
 
 # ---------- 3. Statistical methods ----------
@@ -990,8 +999,9 @@ def lucky_dip(draws: list[tuple[list[int], int, int, str]]) -> None:
 
     low_sum, high_sum = sum_range(draws)
 
-    # Powerball top 3
-    pb_counts = Counter(pb for _, pb, _, _ in recent)
+    # Powerball top 3 — B2 (M9): only era-valid PB values (pre-launch pb=0
+    # rows must never produce a "PB 0" ticket).
+    pb_counts = Counter(pb for _, pb, _, _ in recent if isinstance(pb, int) and 1 <= pb <= POWERBALL_MAX)
     top3_pbs = [pb for pb, _ in pb_counts.most_common(3)]
     if not top3_pbs:
         top3_pbs = list(range(1, POWERBALL_MAX + 1))
@@ -1016,7 +1026,9 @@ def lucky_dip(draws: list[tuple[list[int], int, int, str]]) -> None:
 
         # -- Main numbers --
         if not relax_pn:
-            n_pos = random.randint(4, min(6, len(pos_pool)))
+            # B2 (M9): clamp the lower bound — a concentrated history can
+            # leave fewer than 4 positive numbers (randrange(4, 2) crashed).
+            n_pos = random.randint(min(4, len(pos_pool)), min(6, len(pos_pool)))
             n_neg = 6 - n_pos
             if n_pos > len(pos_pool) or n_neg > len(neg_pool):
                 continue

@@ -36,6 +36,7 @@ from block_analysis import validate_positional_ranges
 # Ticket configuration
 # =========================
 from era_features import powerball_pool_size
+from powerball_rules import POWERBALL_MAX_OLD
 
 NUM_MAIN_NUMBERS = 40  # Total count of possible main numbers (1..40)
 NUM_POWERBALLS = powerball_pool_size()  # era-aware: 10 pre-2026-09-16, 14 after
@@ -145,13 +146,34 @@ def generate_ticket(
     predictions = pipeline.get_data(
         "deep_learning_predictions"
     )  # Retrieve model output from pipeline
-    expected_len = NUM_MAIN_NUMBERS + NUM_POWERBALLS  # Expected vector length (40 + 10)
+    expected_len = NUM_MAIN_NUMBERS + NUM_POWERBALLS  # era-aware: 40 + 10 pre-2026-09-16, 40 + 14 after
 
     # ---------------------------------------------
     # Safety fallback if predictions missing/invalid
     # ---------------------------------------------
 
-    if predictions is None or len(predictions) != expected_len:  # Validate prediction vector
+    if (
+        predictions is not None
+        and len(predictions) == NUM_MAIN_NUMBERS + POWERBALL_MAX_OLD
+        and NUM_POWERBALLS > POWERBALL_MAX_OLD
+    ):
+        # B2 (M7): a width-50 vector is a PRE-ERA model (40 mains + 10 PB).
+        # Retain and explicitly map it instead of silently discarding to
+        # uniform: keep the 40 main probabilities and the 1-10 PB masses,
+        # and give the four new balls (11-14) the mean pre-era PB mass
+        # (no information exists for them). safe_norm renormalises below.
+        print(
+            "Width-50 (pre-era) model output detected: explicitly mapping "
+            "10 Powerball bins onto the current 14-ball pool (new balls get "
+            "the mean pre-era mass)."
+        )
+        predictions = np.asarray(predictions, dtype=float)
+        pb_old = predictions[NUM_MAIN_NUMBERS:]
+        pb_new = np.concatenate([pb_old, np.full(NUM_POWERBALLS - POWERBALL_MAX_OLD, pb_old.mean())])
+        predictions = np.concatenate([predictions[:NUM_MAIN_NUMBERS], pb_new])
+        base_main_prob = safe_norm(predictions[:NUM_MAIN_NUMBERS])
+        base_pb_prob = safe_norm(predictions[NUM_MAIN_NUMBERS:])
+    elif predictions is None or len(predictions) != expected_len:  # Validate prediction vector
         print("Missing or invalid predictions. Using uniform fallback.")
 
         base_main_prob = (

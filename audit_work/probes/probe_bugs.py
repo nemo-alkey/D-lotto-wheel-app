@@ -159,8 +159,12 @@ except IndexError as e:
     report("ensemble([]) crashes", True, f"IndexError: {e}")
 d0 = [mkdraw([1,2,3,4,5,6], pb=0), mkdraw([7,8,9,10,11,12], pb=0), mkdraw([13,14,15,16,17,18], pb=0)]
 r = markov(d0)
-report("markov silently accepts pb=0 (index -1 wrap)", 1 <= r["powerball"] <= 14,
-       f"pb=0 rows alias row 14; returned PB={r['powerball']} though no draw had PB>0")
+# B2 (M8): the bug signature is PB=14 derived purely from pb=0 rows via
+# pb_trans[-1][-1]. The old assertion (1 <= PB <= 14) could not distinguish
+# fixed behavior; post-fix, pb=0 rows are excluded from PB modeling and an
+# all-zero history yields powerball=None (typed "no PB information").
+report("markov silently accepts pb=0 (index -1 wrap)", r["powerball"] == 14,
+       f"all-pb=0 history returned PB={r['powerball']} (pre-fix: 14 via row -1 alias; post-fix: None, zero rows excluded)")
 old30 = [mkdraw([1,2,3,4,5,6], pb=0) for _ in range(30)]
 try:
     ensemble(old30); report("ensemble KeyError on pb=0", False, "no crash")
