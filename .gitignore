@@ -15,6 +15,9 @@ exports/
 # Secrets & credentials — never commit
 deepseek api key.txt
 bmail code.txt
+*.key
+*.pem
+secrets/
 
 # Logs and local state
 *.log
