@@ -226,7 +226,7 @@ def weighted_random(draws: list[Draw]) -> Prediction:
     pb_probs = [pb_counts.get(p, 0) / total_pb for p in range(1, POWERBALL_MAX + 1)]
 
     # Weighted random sample without replacement
-    rng = random.Random()
+    rng = random  # D (m13): global RNG so random.seed() propagates (reproducible)
     pool = list(range(1, 41))
     w = list(main_probs)
     candidates = []
@@ -353,11 +353,11 @@ def pattern(draws: list[Draw]) -> Prediction:
         if prefer_recent:
             recent_in_pool = [n for n in pool if n in recent_set]
             others = [n for n in pool if n not in recent_set]
-            rng = random.Random()
+            rng = random  # D (m13): global RNG so random.seed() propagates (reproducible)
             if len(recent_in_pool) >= count:
                 return rng.sample(recent_in_pool, count)
             return recent_in_pool + rng.sample(others, count - len(recent_in_pool))
-        rng = random.Random()
+        rng = random  # D (m13): global RNG so random.seed() propagates (reproducible)
         return rng.sample(pool, count)
 
     # Build ticket matching the pattern
@@ -402,7 +402,7 @@ def pattern(draws: list[Draw]) -> Prediction:
             continue
 
     if candidates:
-        rng = random.Random()
+        rng = random  # D (m13): global RNG so random.seed() propagates (reproducible)
         chosen = rng.choice(candidates)
     else:
         # Fallback: just pick any numbers matching odd/even and low/high

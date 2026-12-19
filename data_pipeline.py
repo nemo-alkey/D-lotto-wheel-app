@@ -146,7 +146,14 @@ class DataFetcher:
         return None
 
     def fetch_latest(self) -> dict[str, Any] | None:
-        """Fetch the latest draw and insert into DB if new."""
+        """Fetch the latest draw and insert into DB if new.
+
+        D (m10): returns a distinguishable result instead of always None —
+        the fetched draw dict plus ``draw_id`` and ``status``
+        ("inserted" | "exists") on success, None on fetch failure, invalid
+        draw (era/range validation happens in insert_draw, C4) or insert
+        failure. scheduler.check_job relies on the returned draw.
+        """
         result = self.fetch()
         if not result:
             _log("No draw data retrieved.")
@@ -154,6 +161,12 @@ class DataFetcher:
 
         from database import draw_exists as _de
         from database import insert_draw
+
+        # D (m10): insert_draw raises ValueError on a duplicate date (C4),
+        # so check existence up front to report "exists" distinguishably.
+        if _de(result["draw_date"]):
+            _log(f"  Draw {result['draw_date']} already exists.")
+            return {**result, "draw_id": None, "status": "exists"}
 
         try:
             new_id = insert_draw(
@@ -166,14 +179,12 @@ class DataFetcher:
             # C4: invalid draw rejected at the DB boundary — log, don't crash.
             _log(f"  Invalid draw {result['draw_date']}: {e}")
             return None
-        if new_id is None and _de(result["draw_date"]):
-            _log(f"  Draw {result['draw_date']} already exists.")
-        elif new_id:
+        if new_id:
             _log(f"  Inserted draw {result['draw_date']}.")
             # Trigger notification
             self._notify_new_draw(result)
-        else:
-            _log(f"  Failed to insert draw {result['draw_date']}.")
+            return {**result, "draw_id": new_id, "status": "inserted"}
+        _log(f"  Failed to insert draw {result['draw_date']}.")
         return None
 
     def _notify_new_draw(self, draw: dict[str, Any]) -> None:
@@ -231,7 +242,7 @@ def fetch_latest_job() -> None:
 # ---------------------------------------------------------------------------
 
 
-def validate_db() -> dict[str, Any]:
+def validate_db(engine: Any = None) -> dict[str, Any]:
     """Validate the database for data quality issues.
 
     Batch A fixes (audit M1/M2):
@@ -246,10 +257,14 @@ def validate_db() -> dict[str, Any]:
         within an era are all still flagged.
 
     Returns dict with keys: duplicates, gaps, bad_numbers, bad_bonus, bad_pb.
+
+    D (m1): accepts an optional engine so callers (``make check``, tests)
+    can validate a TEMP COPY / read-only target instead of the live DB.
     """
     from database_engine import get_engine
 
-    engine = get_engine()
+    if engine is None:
+        engine = get_engine()
     issues: dict[str, list[str]] = {
         "duplicates": [],
         "gaps": [],
@@ -332,10 +347,32 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Unified data pipeline")
     parser.add_argument("--date", help="Specific draw date (YYYY-MM-DD)")
     parser.add_argument("--validate", action="store_true", help="Validate database integrity")
+    parser.add_argument(
+        "--db",
+        default=None,
+        help="SQLite path to validate (use a COPY; never validates the live DB in-place)",
+    )
     args = parser.parse_args()
 
     if args.validate:
-        issues = validate_db()
+        if args.db:
+            from pathlib import Path
+
+            from sqlalchemy import create_engine
+
+            target = Path(args.db).resolve()
+            if not target.exists():
+                parser.error(f"--db path does not exist: {target}")
+            from config.settings import DB_PATH as _LIVE_DB
+
+            if target == Path(_LIVE_DB).resolve():
+                parser.error(
+                    "refusing to validate the live DB in-place — pass a COPY "
+                    "(see `make check`)"
+                )
+            issues = validate_db(engine=create_engine(f"sqlite:///{target}"))
+        else:
+            issues = validate_db()
         total = sum(len(v) for v in issues.values())
         print(f"DB Validation: {total} issues found\n")
         for category, items in issues.items():

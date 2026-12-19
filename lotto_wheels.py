@@ -14,6 +14,7 @@ POWERBALL_MAX = POWERBALL_MAX_NEW  # era-aware: 10 pre-2026-09-16, 14 after
 
 import csv
 import itertools
+import logging
 import math
 import os
 import random
@@ -43,6 +44,16 @@ from config.settings import DB_PATH
 
 WORKING_DB = DB_PATH
 
+logger = logging.getLogger(__name__)
+
+# D (m16): single source of truth for the Lotto+Powerball line price.
+try:
+    from settings import settings as _app_settings
+
+    _TICKET_COST = _app_settings.ticket_cost
+except ImportError:  # standalone use without the app config
+    _TICKET_COST = 1.50
+
 
 def init_working_db() -> None:
     """Initialise the unified lotto.db schema if it doesn't exist."""
@@ -67,8 +78,17 @@ def load_draws(limit: int | None = None) -> list[tuple[list[int], int, int, str]
             try:
                 nums = [int(x.strip()) for x in nums_str.split(",")]
             except (ValueError, AttributeError):
+                # D (m8): never drop a corrupt row silently.
+                logger.warning(
+                    "load_draws: skipping corrupt numbers row for %s: %r", draw_date, nums_str
+                )
                 continue
             if len(nums) != 6:
+                logger.warning(
+                    "load_draws: skipping row for %s with %d numbers (expected 6)",
+                    draw_date,
+                    len(nums),
+                )
                 continue
             draws.append((nums, powerball, bonus or 0, draw_date))
         return draws
@@ -84,8 +104,10 @@ def positive_negative_split(
         freq.update(nums)
     max_freq = max(freq.values()) if freq else 0
     threshold = max_freq / 2
-    pos = [num for num, cnt in freq.items() if cnt > threshold]
-    neg = [num for num, cnt in freq.items() if cnt <= threshold]
+    # D (m14): unified with albert_analysis.classify_numbers — a count exactly
+    # at the threshold (half the max) is POSITIVE in both modules.
+    pos = [num for num, cnt in freq.items() if cnt >= threshold]
+    neg = [num for num, cnt in freq.items() if cnt < threshold]
     return pos, neg, freq
 
 
@@ -172,16 +194,6 @@ def bayesian_posterior(
     return posterior
 
 
-def markov_probs(draws: list[tuple[list[int], int, str]]) -> dict[int, float]:
-    """Simplified Markov: probability of each number based on last draw's numbers."""
-    if len(draws) < 2:
-        return {i: 1 / 40 for i in range(1, 41)}
-    # count how many times each number appeared after each number in last_draw (very rough)
-    # Instead, use simple frequency of numbers that appeared within 1 step of last draw?
-    # For brevity, return uniform for now -- but can be expanded.
-    return {i: 1 / 40 for i in range(1, 41)}  # placeholder
-
-
 def bandit_recommendation(draws: list[tuple[list[int], int, int, str]]) -> list[int]:
     """Thompson sampling for each number as independent arm."""
     counts: Counter[int] = Counter()
@@ -228,30 +240,37 @@ def get_bonus_stats(
         params.append(end_date)
     where_clause = (" WHERE " + " AND ".join(conditions)) if conditions else ""
 
-    # Max draw_id in filtered range (for gap calculation)
-    max_id_row = conn.execute(f"SELECT MAX(draw_id) FROM draws{where_clause}", params).fetchone()
-    max_draw_id = max_id_row[0] if max_id_row and max_id_row[0] is not None else 0
+    # D (m4): gaps are CHRONOLOGICAL — rank draws by draw_date, never by the
+    # non-chronological draw_id import surrogate. gap = number of draws in
+    # the filtered range after the bonus number's most recent appearance.
+    ordered = conn.execute(
+        f"SELECT bonus FROM draws{where_clause} ORDER BY draw_date, draw_id", params
+    ).fetchall()
+    n_draws = len(ordered)
+    last_idx: dict[int, int] = {}
+    for i, (b,) in enumerate(ordered):
+        last_idx[b] = i
 
-    # Count, last date, last draw_id per bonus number
+    # Count and last date per bonus number
     query = f"""
-        SELECT bonus, COUNT(*) AS cnt, MAX(draw_date) AS last_date, MAX(draw_id) AS last_id
+        SELECT bonus, COUNT(*) AS cnt, MAX(draw_date) AS last_date
         FROM draws{where_clause}
         GROUP BY bonus
         ORDER BY bonus
     """
     rows = conn.execute(query, params).fetchall()
 
-    bonus_map = {row[0]: (row[1], row[2], row[3]) for row in rows}
-    counts = [bonus_map.get(n, (0, None, 0))[0] for n in range(1, 41)]
+    bonus_map = {row[0]: (row[1], row[2]) for row in rows}
+    counts = [bonus_map.get(n, (0, None))[0] for n in range(1, 41)]
     total = sum(counts)
     mean_val = total / 40.0 if total > 0 else 0.0
     std_val = math.sqrt(sum((c - mean_val) ** 2 for c in counts) / 40) if total > 0 else 0.0
 
     results = []
     for n in range(1, 41):
-        cnt, last_date, last_id = bonus_map.get(n, (0, None, 0))
+        cnt, last_date = bonus_map.get(n, (0, None))
         freq_pct = (cnt / total * 100) if total > 0 else 0.0
-        gap = (max_draw_id - last_id) if last_id and max_draw_id else None
+        gap = (n_draws - 1 - last_idx[n]) if n in last_idx else None
         z = abs(cnt - mean_val) / std_val if std_val > 0 else 0.0
         results.append(
             {
@@ -484,13 +503,16 @@ def show_wheel(name: str) -> None:
     print("Ticket combinations (main numbers):")
     for i, comb in enumerate(tickets, 1):
         print(f"{i:02d}: {', '.join(str(x) for x in sorted(comb))}")
-    print(f"\nCost for NZ Lotto Powerball: {len(tickets)} x $1.50 = ${len(tickets)*1.50:.2f}")
+    print(
+        f"\nCost for NZ Lotto Powerball: {len(tickets)} x ${_TICKET_COST:.2f} "
+        f"= ${len(tickets) * _TICKET_COST:.2f}"
+    )
 
 
 def generate_report(draws: list[tuple[list[int], int, int, str]]) -> None:
     print("\n=== Statistical Report (last 30 draws) ===\n")
     pos, neg, freq = positive_negative_split(draws)
-    print(f"Positive numbers (freq > threshold): {sorted(pos)}")
+    print(f"Positive numbers (freq >= threshold): {sorted(pos)}")
     print(f"Negative numbers: {sorted(neg)}")
     ranges = block_analysis(draws)
     print("\nBlock analysis (positional ranges):")
@@ -533,7 +555,7 @@ def score_wheel(
     draw_pb: int,
     draw_bonus: int | None = None,
     draw_date: str | None = None,
-    ticket_cost: float = 1.50,
+    ticket_cost: float = _TICKET_COST,
 ) -> dict[str, Any]:
     """Score a preset wheel against a draw using the official division rules.
 
@@ -758,7 +780,7 @@ def check_all_wheels(
     draw_pb: int,
     draw_bonus: int,
     draw_date: str,
-    bonus_matched: bool = False,
+    bonus_matched: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Check all 5 preset wheels against the given draw.
 
@@ -772,9 +794,12 @@ def check_all_wheels(
         Bonus ball number (1-40).
     draw_date : str
         Draw date string (YYYY-MM-DD) for live prize lookups.
-    bonus_matched : bool
-        If True, the draw's bonus ball is treated as matched for all tickets,
-        triggering Div 2/4/6 upgrades (marked with * in division labels).
+    bonus_matched : bool or None
+        D (m6): None (the default) scores REAL per-ticket bonus matches —
+        a ticket containing the draw's bonus ball gets its Div 2/4/6 upgrade
+        (marked with *). True is the same explicit opt-in; False disables
+        bonus upgrades entirely. The old default False silently disabled
+        upgrades for callers (e.g. live_draw_monitor) that never passed it.
 
     Returns
     -------
@@ -800,7 +825,8 @@ def check_all_wheels(
 
         for ticket in tickets:
             matches = len(set(ticket) & draw_set)
-            ticket_bonus = (draw_bonus in set(ticket)) if bonus_matched else False
+            effective_bonus = True if bonus_matched is None else bonus_matched
+            ticket_bonus = (draw_bonus in set(ticket)) if effective_bonus else False
 
             lotto_div, _ = resolve_divisions(matches, ticket_bonus, pb_hit)
 
@@ -990,8 +1016,9 @@ def lucky_dip(draws: list[tuple[list[int], int, int, str]]) -> None:
       - 3o+3e, 4o+2e, or 2o+4e
       - Powerball from top 3 most frequent in last 30 draws
 
-    If no ticket satisfies all constraints after 1000 attempts, constraints
-    are gradually relaxed stage by stage.
+    If no ticket satisfies all constraints after 5000 attempts, constraints
+    are gradually relaxed stage by stage (stages at attempt 1000/2000/3000/
+    4000: pos/neg, sum range, odd/even, then adjacency).
     """
     if len(draws) == 0:
         nums = sorted(random.sample(range(1, 41), 6))

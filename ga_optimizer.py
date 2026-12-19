@@ -43,13 +43,13 @@ class WheelOptimizerGA:
     quick : bool
         Quick Mode (faster, less optimal): use 5,000 Monte Carlo
         simulations per fitness evaluation instead of 50,000.
-    seed : int or None
-        Seed for the LOCAL random.Random used for individuals, mutation,
-        crossover and tournament selection, and propagated to
-        simulate_bonus_ev (C3 fix, audit 2026-12-15). Equal seeds give
-        reproducible runs; None keeps unseeded behaviour. No global random
-        state is touched.
-    """
+        seed : int or None
+            Seed for the LOCAL random.Random used for individuals, mutation,
+            crossover and tournament selection, and propagated to
+            simulate_bonus_ev (C3 fix, audit 2026-12-15). Equal seeds give
+            reproducible runs; None keeps unseeded behaviour. No global random
+            state is touched.
+        """
 
     FULL_SIMS = 50_000
     QUICK_SIMS = 5_000
@@ -63,6 +63,10 @@ class WheelOptimizerGA:
         seed: int | None = None,
     ):
         self.conn = conn
+        # D (m13): a zero/negative population used to crash later with a
+        # bare max([]) ValueError — reject it up front with a clear message.
+        if population_size < 1:
+            raise ValueError(f"population_size must be >= 1, got {population_size}")
         self.pop_size = population_size
         self.generations = generations
         self.quick = quick
@@ -191,7 +195,7 @@ class WheelOptimizerGA:
                     "generation": gen + 1,
                     "best_fitness": round(self.best_fitness, 4),
                     "avg_fitness": round(avg_fit, 4),
-                    "max_fitness": round(max(fitnesses), 4),
+                    "max_fitness": round(max(fitnesses), 4) if fitnesses else 0.0,
                 }
             )
 

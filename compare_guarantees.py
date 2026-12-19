@@ -15,67 +15,38 @@ Usage:
 import argparse
 import itertools
 import random
-import sqlite3
 import sys
 import time
-from collections import Counter
 from pathlib import Path
 
+import abbreviated_wheel_core as core
+
+try:
+    from settings import settings as _app_settings
+
+    _LOTTO_ONLY_COST = _app_settings.lotto_only_ticket_cost
+    _PB_LINE_COST = _app_settings.ticket_cost
+except ImportError:  # standalone use without the app config
+    _LOTTO_ONLY_COST, _PB_LINE_COST = 0.70, 1.50
+
 DB_PATH = Path.cwd() / "data" / "lotto.db"
-COST_PER_LINE = 0.70
 TICKET_SIZE = 6
 LOTTO_MIN, LOTTO_MAX = 1, 40
 
 
 # ── Pool helpers ────────────────────────────────────────────────────────
-def get_hot_numbers(top_n: int = 40) -> list[int]:
-    if not DB_PATH.exists():
-        return []
-    conn = sqlite3.connect(str(DB_PATH.resolve()), timeout=10)
-    rows = conn.execute("SELECT numbers FROM draws").fetchall()
-    conn.close()
-    freq = Counter()
-    for (nums_str,) in rows:
-        freq.update(int(x) for x in nums_str.split(","))
-    return [n for n, _ in freq.most_common(top_n)]
-
-
 def generate_pool(
     pool_size: int, strategy: str, include: list[int], exclude: list[int]
 ) -> list[int]:
-    available = [n for n in range(LOTTO_MIN, LOTTO_MAX + 1) if n not in exclude]
-    include = [n for n in include if n in available]
-    if len(include) > pool_size:
-        raise ValueError("Too many included numbers for pool size")
-    remaining = [n for n in available if n not in include]
-    needed = pool_size - len(include)
+    """Delegate to the Batch C core (D, CLI strategy anchor).
 
-    if strategy == "hot":
-        hot = get_hot_numbers(LOTTO_MAX)
-        candidates = [n for n in hot if n in remaining]
-        pool = include + candidates[:needed]
-    elif strategy == "cold":
-        hot = set(get_hot_numbers(LOTTO_MAX))
-        cold = [n for n in remaining if n not in hot]
-        pool = include + cold[:needed]
-    elif strategy == "balanced":
-        pool = include
-        # Interleave from start/middle/end for spread
-        sources = [remaining, remaining[::-1], remaining[::2], remaining[1::2]]
-        idx = 0
-        while len(pool) < pool_size and idx < 1000:
-            src = sources[idx % len(sources)]
-            pos = idx // len(sources)
-            if pos < len(src) and src[pos] not in pool:
-                pool.append(src[pos])
-            idx += 1
-    else:
-        pool = include + random.sample(remaining, needed)
-
-    if len(pool) < pool_size:
-        extras = [n for n in remaining if n not in pool]
-        pool += random.sample(extras, pool_size - len(pool))
-    return sorted(pool[:pool_size])
+    hot/cold/balanced are frequency-aware and deterministic — the old local
+    copy defined cold as 'not in the hot set', which is empty on full
+    history and silently degenerated to uniform random. Only 'random'
+    samples, intentionally uniform, reproducible via --seed.
+    """
+    freq = core.main_frequencies_from_db(str(DB_PATH))
+    return core.generate_pool(pool_size, strategy, include, exclude, freq=freq)
 
 
 # ── Guarantee parsing ───────────────────────────────────────────────────
@@ -175,7 +146,12 @@ Examples:
         "--numbers", type=str, help="Comma-separated exact pool (overrides --pool-size)"
     )
     parser.add_argument(
-        "--strategy", type=str, default="random", choices=["random", "hot", "cold", "balanced"]
+        "--strategy",
+        type=str,
+        default="random",
+        choices=["random", "hot", "cold", "balanced"],
+        help="Pool strategy: hot/cold rank observed frequencies, balanced "
+        "spreads ranges (all deterministic); random is intentionally uniform.",
     )
     parser.add_argument("--include", type=str, help="Comma-separated must-include numbers")
     parser.add_argument("--exclude", type=str, help="Comma-separated excluded numbers")
@@ -195,8 +171,18 @@ Examples:
     if args.seed is not None:
         random.seed(args.seed)
 
-    include = [int(x.strip()) for x in args.include.split(",")] if args.include else []
-    exclude = [int(x.strip()) for x in args.exclude.split(",")] if args.exclude else []
+    try:
+        include = (
+            core.dedupe_numbers(core.parse_number_list(args.include)) if args.include else []
+        )
+        exclude = (
+            core.dedupe_numbers(core.parse_number_list(args.exclude)) if args.exclude else []
+        )
+        core.validate_numbers(include, "Include numbers")
+        core.validate_numbers(exclude, "Exclude numbers")
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
 
     if args.numbers:
         pool = sorted({int(x.strip()) for x in args.numbers.split(",")})
@@ -207,7 +193,11 @@ Examples:
         if args.pool_size < TICKET_SIZE or args.pool_size > 20:
             print("Error: --pool-size must be 6–20.")
             sys.exit(1)
-        pool = generate_pool(args.pool_size, args.strategy, include, exclude)
+        try:
+            pool = generate_pool(args.pool_size, args.strategy, include, exclude)
+        except ValueError as e:
+            print(f"Error: {e}")
+            sys.exit(1)
 
     guarantees = [g.strip() for g in args.guarantees.split(",")]
     out_dir = Path(args.output_dir)
@@ -233,7 +223,9 @@ Examples:
 
         full_count = len(list(itertools.combinations(pool, TICKET_SIZE)))
         reduction = (len(tickets) / full_count * 100) if full_count else 0
-        cost = len(tickets) * COST_PER_LINE
+        # D (m16): PB-aware line cost from the canonical settings.
+        line_cost = _PB_LINE_COST if args.powerball else _LOTTO_ONLY_COST
+        cost = len(tickets) * line_cost
 
         # Verification
         ver_pass, ver_ratio, ver_worst = False, 0.0, 0

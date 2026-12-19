@@ -1,34 +1,40 @@
 # NZ Lotto Powerball — Makefile
 # Common development and deployment tasks.
 
-.PHONY: help install test lint run-api run-dash docker-up docker-down migrate
+# D (m1): targets use the real test layout (tests/, legacy lives in
+# tests/legacy). PYTHON is overridable so the audit venv can be used:
+#   make test PYTHON=.audit_venv/bin/python
+PYTHON ?= python3
+PYTEST = $(PYTHON) -m pytest
+
+.PHONY: help install test test-unit test-integration test-fast test-legacy lint check run-api run-dash docker-up docker-down migrate
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-15s\033[0m %s\n", $$1, $$2}'
 
 install:  ## Install Python dependencies
-	pip install -r requirements.txt
+	$(PYTHON) -m pip install -r requirements.txt
 
-test:  ## Run full test suite (tests/ + legacy test_lotto.py)
-	pytest tests test_lotto.py
+test:  ## Run full test suite (tests/: unit + integration + legacy + e2e)
+	$(PYTEST) tests
 
 test-unit:  ## Run unit tests only
-	pytest tests/unit
+	$(PYTEST) tests/unit
 
 test-integration:  ## Run integration tests only (requires DB)
-	pytest tests/integration -m integration
+	$(PYTEST) tests/integration -m integration
 
 test-fast:  ## Run tests excluding slow ones
-	pytest tests -m "not slow"
+	$(PYTEST) tests -m "not slow"
 
-test-legacy:  ## Run legacy test_lotto.py suite
-	pytest test_lotto.py -v --tb=short
+test-legacy:  ## Run legacy suite (tests/legacy/test_lotto_legacy.py)
+	$(PYTEST) tests/legacy -v --tb=short
 
 lint:  ## Lint with ruff
 	ruff check . --ignore=F401,E402
 
 migrate:  ## Run database migrations
-	python -m alembic upgrade head
+	$(PYTHON) -m alembic upgrade head
 
 run-api:  ## Start FastAPI server
 	uvicorn api:app --host 0.0.0.0 --port 8000 --reload
@@ -55,8 +61,11 @@ seed-admin:  ## Create initial admin user
 	@[ -n "$(JWT_ADMIN_PASSWORD)" ] || (echo "Set JWT_ADMIN_PASSWORD env var"; exit 1)
 	JWT_ADMIN_PASSWORD=$(JWT_ADMIN_PASSWORD) python create_admin.py
 
-check:  ## Run full validation (DB + API)
-	python data_pipeline.py --validate
+check:  ## Validate DB integrity on a TEMP COPY (never writes the live DB)
+	@tmp=$$(mktemp -d); \
+	cp data/lotto.db $$tmp/lotto.db; \
+	$(PYTHON) data_pipeline.py --validate --db $$tmp/lotto.db; \
+	rc=$$?; rm -rf $$tmp; exit $$rc
 
 clean:  ## Remove cache and build artifacts
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true

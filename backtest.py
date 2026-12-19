@@ -1100,6 +1100,7 @@ def simulate_strike_ev(
     strike_numbers: list[int],
     num_sims: int = 100_000,
     pool_amount: float | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """Simulate Lotto Strike expected value for a fixed set of 4 numbers.
 
@@ -1136,7 +1137,7 @@ def simulate_strike_ev(
 
     cost_per_line = 1.00
 
-    rng = np.random.default_rng()
+    rng = np.random.default_rng(seed)  # D (m13): honor caller seed
     total_prize = 0.0
     div_counts: dict[int, int] = {}
     match_dist: dict[int, int] = {0: 0, 1: 0, 2: 0, 3: 0, 4: 0}
@@ -1179,7 +1180,7 @@ def simulate_strike_ev(
 
 
 def _bootstrap_ci(
-    data: list[float], n_resamples: int = 1000, ci: float = 95.0
+    data: list[float], n_resamples: int = 1000, ci: float = 95.0, seed: int | None = None
 ) -> tuple[float, float]:
     """Compute bootstrap confidence interval for the mean of `data`.
 
@@ -1203,7 +1204,7 @@ def _bootstrap_ci(
     arr = np.array(data, dtype=float)
     n = len(arr)
     means = np.empty(n_resamples)
-    rng = np.random.default_rng()
+    rng = np.random.default_rng(seed)  # D (m13): honor caller seed
     for i in range(n_resamples):
         sample = rng.choice(arr, size=n, replace=True)
         means[i] = sample.mean()

@@ -10,6 +10,8 @@ from typing import Any
 
 from numbers import Integral
 
+import logging
+
 from sqlalchemy import (
     Column,
     Connection,
@@ -23,6 +25,8 @@ from sqlalchemy import (
 )
 
 from database_engine import get_engine
+
+logger = logging.getLogger(__name__)
 from powerball_rules import (
     LOTTO_NUMBERS_PER_DRAW,
     LOTTO_POOL_SIZE,
@@ -268,6 +272,12 @@ def fetch_all_draws() -> list[dict[str, Any]]:
             try:
                 num_list = [int(x) for x in str(nums_str).split(",")]
             except (ValueError, AttributeError):
+                # D (m8): never drop a corrupt row silently.
+                logger.warning(
+                    "fetch_all_draws: skipping corrupt numbers row for %s: %r",
+                    draw_date,
+                    nums_str,
+                )
                 continue
             draws_list.append(
                 {
@@ -297,6 +307,12 @@ def fetch_recent_draws(limit: int = 10) -> list[dict[str, Any]]:
             try:
                 num_list = [int(x) for x in str(nums_str).split(",")]
             except (ValueError, AttributeError):
+                # D (m8): never drop a corrupt row silently.
+                logger.warning(
+                    "fetch_recent_draws: skipping corrupt numbers row for %s: %r",
+                    draw_date,
+                    nums_str,
+                )
                 continue
             draws_list.append(
                 {

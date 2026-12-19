@@ -9,7 +9,15 @@
 import json  # For JSON read/write operations
 import logging  # For logging events and errors
 import os  # For checking file existence
+import tempfile  # For atomic writes (D/m9)
+from numbers import Integral  # Integer validation incl. numpy ints (D/m9)
 from typing import Any, cast  # For type annotations
+
+from powerball_rules import (  # Game rules — single source of truth (D/m9)
+    LOTTO_NUMBERS_PER_DRAW,
+    LOTTO_POOL_SIZE,
+    POWERBALL_MAX_NEW,
+)
 
 # Configure logging for this module
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -71,6 +79,12 @@ def save_current_ticket(ticket: list[dict[str, Any]]) -> None:
         - "line": List[int] - A list of main lottery numbers.
         - "powerball": int - The Powerball number.
 
+    D (m9): every entry is VALIDATED (exactly LOTTO_NUMBERS_PER_DRAW distinct
+    integers in 1..LOTTO_POOL_SIZE; Powerball 1..POWERBALL_MAX_NEW) and
+    invalid entries raise ValueError instead of being silently coerced or
+    skipped. The file is written ATOMICALLY (temp file + os.replace) so a
+    failed write never corrupts the previous ticket.
+
     Args:
     - ticket (List[Dict[str, Any]]): A list of ticket entries to be saved.
 
@@ -82,39 +96,52 @@ def save_current_ticket(ticket: list[dict[str, Any]]) -> None:
         logging.error("Ticket data must be a list of dictionaries.")
         raise ValueError("Invalid ticket format: Expected a list of dictionaries.")
 
-    normalized_ticket = []  # To store validated and cleaned ticket entries
+    normalized_ticket = []  # To store validated ticket entries
     for idx, line_dict in enumerate(ticket):
-        # Validate that each entry is a dictionary
-        if not isinstance(line_dict, dict):
-            logging.warning(f"Skipping invalid ticket entry at index {idx}: Expected a dictionary.")
-            continue
-        # Ensure each entry contains the required keys
-        if "line" not in line_dict or "powerball" not in line_dict:
-            logging.warning(
-                f"Skipping ticket entry at index {idx}: Missing 'line' or 'powerball' key."
+        if not isinstance(line_dict, dict) or "line" not in line_dict or "powerball" not in line_dict:
+            raise ValueError(
+                f"Ticket entry {idx}: expected a dict with 'line' and 'powerball' keys."
             )
-            continue
-        # Validate that all numbers are integers
-        try:
-            main_line = [int(num) for num in line_dict["line"]]
-            pball = int(line_dict["powerball"])
-        except (ValueError, TypeError) as e:
-            logging.warning(
-                f"Skipping ticket entry at index {idx} due to invalid number types: {e}."
+        line = line_dict["line"]
+        pball = line_dict["powerball"]
+        if not isinstance(line, (list, tuple)) or len(line) != LOTTO_NUMBERS_PER_DRAW:
+            raise ValueError(
+                f"Ticket entry {idx}: line must have exactly {LOTTO_NUMBERS_PER_DRAW} numbers."
             )
-            continue
-        # Add the cleaned entry to the normalized ticket list
-        normalized_ticket.append({"line": main_line, "powerball": pball})
+        if any(isinstance(n, bool) or not isinstance(n, Integral) for n in line):
+            raise ValueError(f"Ticket entry {idx}: main numbers must be integers.")
+        if len(set(line)) != LOTTO_NUMBERS_PER_DRAW:
+            raise ValueError(f"Ticket entry {idx}: duplicate main numbers.")
+        if any(not (1 <= n <= LOTTO_POOL_SIZE) for n in line):
+            raise ValueError(
+                f"Ticket entry {idx}: main numbers must be in 1..{LOTTO_POOL_SIZE}."
+            )
+        if isinstance(pball, bool) or not isinstance(pball, Integral) or not (
+            1 <= pball <= POWERBALL_MAX_NEW
+        ):
+            raise ValueError(
+                f"Ticket entry {idx}: powerball must be an integer in 1..{POWERBALL_MAX_NEW}."
+            )
+        normalized_ticket.append({"line": [int(n) for n in line], "powerball": int(pball)})
 
     # Prepare the data to save
     data_to_save = {"current_ticket": normalized_ticket}
 
+    # Atomic write: temp file in the same directory, then os.replace.
+    target = os.path.abspath(CURRENT_TICKET_FILE)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=os.path.dirname(target), prefix=".current_ticket_", suffix=".tmp"
+    )
     try:
-        # Write the validated data to the file
-        with open(CURRENT_TICKET_FILE, "w") as f:
+        with os.fdopen(fd, "w") as f:
             json.dump(data_to_save, f, indent=2)
-        logging.info(
-            f"Successfully saved {len(normalized_ticket)} ticket line(s) to '{CURRENT_TICKET_FILE}'."
-        )
-    except Exception as e:
-        logging.error(f"Failed to save ticket data to '{CURRENT_TICKET_FILE}': {e}.")
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    logging.info(
+        f"Successfully saved {len(normalized_ticket)} ticket line(s) to '{CURRENT_TICKET_FILE}'."
+    )

@@ -22,7 +22,16 @@ st.set_page_config(
 LOTTO_MIN, LOTTO_MAX = core.LOTTO_MIN, core.LOTTO_MAX  # 1..LOTTO_POOL_SIZE
 TICKET_SIZE = LOTTO_NUMBERS_PER_DRAW
 PB_MIN, PB_MAX = core.PB_MIN, POWERBALL_MAX_NEW
-COST_PER_LINE = 0.70
+# D (m16): canonical line pricing from settings — a Lotto-only line costs
+# lotto_only_ticket_cost; adding Powerball costs the full ticket_cost
+# (the surcharge is the difference). No more hardcoded inconsistent rates.
+try:
+    from settings import settings as _app_settings
+
+    _LOTTO_ONLY_COST = _app_settings.lotto_only_ticket_cost
+    _PB_LINE_COST = _app_settings.ticket_cost
+except ImportError:  # standalone use without the app config
+    _LOTTO_ONLY_COST, _PB_LINE_COST = 0.70, 1.50
 DB_PATH = Path.cwd() / "data" / "lotto.db"
 
 
@@ -284,7 +293,8 @@ if st.button("🚀 Generate Wheel", type="primary", use_container_width=True):
 
         full_count = len(list(itertools.combinations(pool, TICKET_SIZE)))
         reduction = (len(tickets) / full_count * 100) if full_count else 0
-        cost = len(tickets) * COST_PER_LINE
+        line_cost = _PB_LINE_COST if powerball is not None else _LOTTO_ONLY_COST
+        cost = len(tickets) * line_cost
 
         # ── Metrics ─────────────────────────────────────────────────────
         m1, m2, m3, m4 = st.columns(4)

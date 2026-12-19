@@ -2,12 +2,14 @@
 ## Project: Lotto Generator
 ## Purpose of File: To Analyze and Normalize Lottery Number Frequencies (fixed)
 ## Description:
-## Computes normalized frequency for main (1..40) and Powerball (1..10).
+## Computes normalized frequency for main (1..40) and Powerball (era-aware:
+## 1..10 before 2026-09-16, 1..14 after — powerball_rules is the source).
 ## Handles powerball values that may be stored as ints or lists.
-## Stores "number_frequency" (40,), "powerball_frequency" (10,), and
-## "number_frequency_combined" (50,) in the pipeline.
+## Stores "number_frequency" (40,), "powerball_frequency" (NUM_POWERBALL,),
+## and "number_frequency_combined" (40+NUM_POWERBALL,) in the pipeline.
 
 import logging  # Logging for warnings and progress messages
+from numbers import Integral  # Accepts numpy ints too (D/m12)
 from typing import Any  # Allows flexible typing for the pipeline object
 
 import numpy as np  # Numerical library for fast counting and normalization
@@ -21,7 +23,7 @@ from era_features import powerball_pool_size
 
 NUM_MAIN = 40  # Total possible main lottery numbers (1–40)
 NUM_POWERBALL = powerball_pool_size()  # era-aware: 10 pre-2026-09-16, 14 after
-TOTAL_NUM = NUM_MAIN + NUM_POWERBALL  # Combined output width (50)
+TOTAL_NUM = NUM_MAIN + NUM_POWERBALL  # Combined output width (50 pre / 54 post)
 
 
 def analyze_number_frequency(pipeline: Any) -> None:
@@ -30,8 +32,10 @@ def analyze_number_frequency(pipeline: Any) -> None:
 
     Outputs:
         pipeline["number_frequency"]           -> shape (40,)
-        pipeline["powerball_frequency"]        -> shape (10,)
-        pipeline["number_frequency_combined"]  -> shape (50,)
+        pipeline["powerball_frequency"]        -> shape (NUM_POWERBALL,)
+            era-aware: (10,) before 2026-09-16, (14,) after
+        pipeline["number_frequency_combined"]  -> shape (40+NUM_POWERBALL,)
+            (50,) pre-change, (54,) post-change
     """
 
     historical_data = pipeline.get_data("historical_data")  # Retrieve stored historical draws
@@ -55,7 +59,8 @@ def analyze_number_frequency(pipeline: Any) -> None:
     for draw in historical_data:  # Loop through every historical draw
         nums = draw.get("numbers") or []  # Get main numbers list safely
         for n in nums:  # Check each number in the draw
-            if isinstance(n, int) and 1 <= n <= NUM_MAIN:  # Validate number range
+            # D (m12): Integral accepts numpy ints (isinstance(n, int) rejected them)
+            if isinstance(n, Integral) and not isinstance(n, bool) and 1 <= n <= NUM_MAIN:
                 all_main.append(n)  # Store valid number
 
     if all_main:  # Only compute if at least one valid number exists
@@ -79,18 +84,18 @@ def analyze_number_frequency(pipeline: Any) -> None:
     for draw in era_draws:  # Loop through current-era draws only
         pb = draw.get("powerball")  # Powerball may be int or list
 
-        if isinstance(pb, int) and 1 <= pb <= NUM_POWERBALL:  # Single PB value
+        if isinstance(pb, Integral) and not isinstance(pb, bool) and 1 <= pb <= NUM_POWERBALL:
             all_pbs.append(pb)
 
         elif isinstance(pb, list):  # Some data sources store PB as list
             for p in pb:
-                if isinstance(p, int) and 1 <= p <= NUM_POWERBALL:
+                if isinstance(p, Integral) and not isinstance(p, bool) and 1 <= p <= NUM_POWERBALL:
                     all_pbs.append(p)
 
     if all_pbs:  # Only compute if at least one valid PB exists
         counts_pb = np.bincount(  # Count PB occurrences
             np.array(all_pbs, dtype=int) - 1,  # Convert to 0-based index
-            minlength=NUM_POWERBALL,  # Ensure length is exactly 10
+            minlength=NUM_POWERBALL,  # Ensure era-correct length (10 or 14)
         )
         powerball_frequency = counts_pb / counts_pb.sum()  # Normalize to probabilities
     else:
@@ -103,7 +108,7 @@ def analyze_number_frequency(pipeline: Any) -> None:
         n
         for draw in historical_data
         for n in (draw.get("numbers") or [])
-        if not (isinstance(n, int) and 1 <= n <= NUM_MAIN)
+        if not (isinstance(n, Integral) and not isinstance(n, bool) and 1 <= n <= NUM_MAIN)
     ]
 
     invalid_pb = []  # Detect invalid PB entries (current era only — pre-era
@@ -115,13 +120,20 @@ def analyze_number_frequency(pipeline: Any) -> None:
         if pb is None:
             continue
 
-        if isinstance(pb, int):
+        # D (m12): pb=0 is the legitimate pre-Powerball representation,
+        # not an "invalid" value — never log it as such.
+        if pb == 0:
+            continue
+
+        if isinstance(pb, Integral) and not isinstance(pb, bool):
             if not (1 <= pb <= NUM_POWERBALL):
                 invalid_pb.append(pb)
 
         elif isinstance(pb, list):
             for p in pb:
-                if not (isinstance(p, int) and 1 <= p <= NUM_POWERBALL):
+                if p == 0:
+                    continue
+                if not (isinstance(p, Integral) and not isinstance(p, bool) and 1 <= p <= NUM_POWERBALL):
                     invalid_pb.append(p)
         else:
             invalid_pb.append(pb)
@@ -136,10 +148,10 @@ def analyze_number_frequency(pipeline: Any) -> None:
     # SAVE
     # ----------------------
     pipeline.add_data("number_frequency", number_frequency)  # Store main probabilities (40,)
-    pipeline.add_data("powerball_frequency", powerball_frequency)  # Store PB probabilities (10,)
+    pipeline.add_data("powerball_frequency", powerball_frequency)  # PB probabilities (era width,)
     pipeline.add_data(
         "number_frequency_combined",
-        np.concatenate([number_frequency, powerball_frequency]),  # Store combined vector (50,)
+        np.concatenate([number_frequency, powerball_frequency]),  # Combined (40+era width,)
     )
 
     logging.info("Number frequency analysis completed.")  # Confirm completion

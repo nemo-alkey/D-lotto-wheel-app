@@ -58,16 +58,37 @@ TICKET_LINES = 12
 # ============================================================
 # Utility Functions
 # ============================================================
-def verify_draw_order() -> None:
-    """Verify that draw_id reflects chronological order."""
-    all_draws = fetch_all_draws()
-    if not all_draws:
-        return
-    dates = [draw["draw_date"] for draw in all_draws]
+def verify_draw_order() -> bool:
+    """Verify that draw_id order matches chronological date order.
+
+    D (m3): the old check compared the output of an ORDER BY draw_date
+    query against its own sorted self — vacuous, always passed. This reads
+    rows in draw_id order and checks that draw_date (ISO strings) is
+    non-decreasing, so a non-chronological import surrogate IS detected.
+    Read-only. Returns True when consistent (or when there are no draws).
+    """
+    from sqlalchemy import text
+
+    from database_engine import get_engine
+
+    engine = get_engine()
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT draw_id, draw_date FROM draws ORDER BY draw_id")
+        ).fetchall()
+    if not rows:
+        print("Verification Passed: no draws to check.")
+        return True
+    dates = [r[1] for r in rows]
     if dates == sorted(dates):
         print("Verification Passed: draw_id correctly reflects chronological order.")
-    else:
-        print("Verification Failed: draw_id does NOT correctly reflect chronological order.")
+        return True
+    i = next(i for i in range(1, len(dates)) if dates[i] < dates[i - 1])
+    print(
+        "Verification Failed: draw_id does NOT correctly reflect chronological order — "
+        f"draw_id {rows[i][0]} ({dates[i]}) follows draw_id {rows[i - 1][0]} ({dates[i - 1]})."
+    )
+    return False
 
 
 def get_latest_draw_date() -> datetime | None:
@@ -280,7 +301,6 @@ if __name__ == "__main__":
 
         if cmd == "optimize-wheel":
             parser = argparse.ArgumentParser(description="GA wheel optimiser")
-            parser.add_argument("command", help="Sub-command")
             parser.add_argument("--generations", type=int, default=30)
             parser.add_argument("--population", type=int, default=50)
             parser.add_argument("--seed", type=int, default=None)
@@ -298,7 +318,10 @@ if __name__ == "__main__":
             conn = sqlite3.connect(DB_PATH)
             try:
                 ga = WheelOptimizerGA(
-                    conn, population_size=args.population, generations=args.generations
+                    conn,
+                    population_size=args.population,
+                    generations=args.generations,
+                    seed=args.seed,
                 )
                 result = ga.evolve()
             finally:
@@ -376,7 +399,7 @@ if __name__ == "__main__":
 
         else:
             print(f"Unknown command: {cmd}")
-            print("Available: optimize-wheel, crawl, apiverve, import-csv, xgboost")
+            print("Available: optimize-wheel, crawl, apiverve, import-csv")
 
     else:
         main()

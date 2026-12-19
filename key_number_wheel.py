@@ -16,6 +16,15 @@ from pathlib import Path
 
 from powerball_rules import POWERBALL_MAX_NEW
 
+# D (m16): canonical Lotto+Powerball line price from settings (this wheel
+# always plays a fixed Powerball, so the full line price applies).
+try:
+    from settings import settings as _app_settings
+
+    _LINE_COST = _app_settings.ticket_cost
+except ImportError:  # standalone use without the app config
+    _LINE_COST = 1.50
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate key-number lottery wheels")
@@ -83,7 +92,7 @@ def main() -> int:
             tickets.append(ticket)
 
     print(f"\nNumber of tickets: {len(tickets)}")
-    print(f"Cost: ${len(tickets) * 0.70:.2f} (at $0.70 per ticket)")
+    print(f"Cost: ${len(tickets) * _LINE_COST:.2f} (at ${_LINE_COST:.2f} per ticket)")
 
     print("\nTickets:")
     for i, ticket in enumerate(tickets, 1):

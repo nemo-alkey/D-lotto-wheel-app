@@ -34,6 +34,9 @@ def _parse_guarantee(guarantee: str) -> tuple[int, int]:
     if "if" not in s:
         raise ValueError(f"Invalid guarantee format: '{guarantee}'. Use 'X if Y'.")
     parts = s.split("if")
+    # D (m11): reject extra parts ("4 if 4 if 4") instead of ignoring them.
+    if len(parts) != 2:
+        raise ValueError(f"Invalid guarantee format: '{guarantee}'. Use 'X if Y'.")
     try:
         return int(parts[0]), int(parts[1])
     except ValueError:
@@ -377,7 +380,9 @@ def _heuristic_wheel(
     """
     pool_size = len(nums)
     ticket_size = 6
-    rng = random.Random()
+    # D (m13): use the GLOBAL random module so a caller's random.seed(...)
+    # (e.g. CLI --seed) propagates to the heuristic path — reproducible runs.
+    rng = random
 
     # Sample trigger combos to estimate coverage (can't enumerate all)
     # For heuristic, we just pick balanced-looking tickets.
@@ -463,6 +468,11 @@ def bonus_hotzone_coverage(
     pool = sorted({n for ticket in tickets for n in ticket})
     if not pool:
         return 0.0, [], []
+
+    # D (m17): a non-positive lookback would become SQLite LIMIT -1 (= ALL
+    # rows) — reject it explicitly instead of silently scanning everything.
+    if lookback < 1:
+        raise ValueError(f"lookback must be >= 1, got {lookback}")
 
     rows = conn.execute(
         "SELECT bonus FROM draws ORDER BY draw_date DESC LIMIT ?",
