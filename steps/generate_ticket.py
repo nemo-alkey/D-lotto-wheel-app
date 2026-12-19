@@ -351,3 +351,19 @@ def generate_ticket(
 
     save_current_ticket(ticket)  # Persist ticket to storage
     return ticket  # Return ticket to caller
+
+
+def generate_ticket_safe(pipeline: DataPipeline) -> list[dict[str, Any]] | None:
+    """Generate a ticket, surfacing hard-constraint failure as a clear error.
+
+    Batch C (B1 carry-forward): generate_ticket raises RuntimeError when no
+    line satisfies the hard constraints (it never emits a violating ticket).
+    Callers (the CLI ticket path in main.py) must show a friendly message —
+    not a traceback — and skip the ticket display. Returns None on failure.
+    """
+    try:
+        return generate_ticket(pipeline)
+    except RuntimeError as e:
+        print(f"\n[ERROR] Ticket generation failed: {e}")
+        print("No ticket was emitted. Relax the sum/block constraints and try again.")
+        return None

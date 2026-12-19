@@ -199,13 +199,26 @@ def _step_review() -> bool:
         guarantee_desc = wiz["wheel_preset"]
     else:
         custom = wiz.get("wheel_custom", {})
-        tickets, desc = generate_abbreviated_wheel(
-            pool,
-            guarantee=custom.get("guarantee", "4 if 4"),
-            max_tickets=min(wiz["max_lines"], 200),
-            verbose=False,
-        )
+        wheel_meta: dict = {}
+        try:
+            tickets, desc = generate_abbreviated_wheel(
+                pool,
+                guarantee=custom.get("guarantee", "4 if 4"),
+                max_tickets=min(wiz["max_lines"], 200),
+                verbose=False,
+                metadata=wheel_meta,
+            )
+        except ValueError as e:
+            # Batch C (B1 carry-forward): graceful failure — clear error, no
+            # traceback in the UI.
+            st.error(f"Wheel generation failed: {e}")
+            return False
         guarantee_desc = desc
+        # Batch C: surface the partial-coverage WARNING (machine-readable
+        # metadata) instead of burying it in the description text. Heuristic
+        # wheels carry no covering guarantee (desc says so explicitly).
+        if wheel_meta.get("partial_coverage"):
+            st.warning(desc)
 
     wiz["generated_tickets"] = tickets
     wiz["guarantee_desc"] = guarantee_desc

@@ -23,10 +23,20 @@ def test_abbreviated_wheel_uses_current_powerball_limit(
     import abbreviated_wheel
 
     monkeypatch.setattr(abbreviated_wheel, "DB_PATH", tmp_path / "missing.db")
-    monkeypatch.setattr(abbreviated_wheel.random, "randint", lambda low, high: high)
+
+    # Batch C (M10/C1) update — this test previously encoded the OLD wrong
+    # behavior: with no DB it asserted get_hot_powerball() == 14 via a silent
+    # random.randint fallback (monkeypatched to return the upper bound).
+    # The fix removes that fallback: no era-valid PB history -> None
+    # (the UI renders "no data"), never 0 and never a random substitute.
+    # random.randint now raises to prove it is never consulted.
+    def _no_random(low: int, high: int) -> int:
+        raise AssertionError("hot Powerball must not fall back to random sampling")
+
+    monkeypatch.setattr(abbreviated_wheel.random, "randint", _no_random)
 
     assert abbreviated_wheel.PB_MAX == POWERBALL_MAX_NEW
-    assert abbreviated_wheel.get_hot_powerball() == POWERBALL_MAX_NEW
+    assert abbreviated_wheel.get_hot_powerball() is None
     source = (PROJECT_ROOT / "abbreviated_wheel.py").read_text(encoding="utf-8")
     assert 'st.number_input("Fixed Powerball", min_value=1, max_value=PB_MAX, value=7)' in source
 

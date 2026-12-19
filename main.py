@@ -35,7 +35,7 @@ from steps.clustering import kmeans_clustering_and_correlation
 from steps.decay import calculate_decay_factors
 from steps.entropy import shannon_entropy_features
 from steps.frequency import analyze_number_frequency
-from steps.generate_ticket import generate_ticket
+from steps.generate_ticket import generate_ticket, generate_ticket_safe
 
 # Pipeline steps
 from steps.historical import process_historical_data
@@ -255,7 +255,9 @@ def main() -> None:
             safe_run(markov_features, pipeline, "Markov Features")
             safe_run(shannon_entropy_features, pipeline, "Entropy Features")
             # --- Generate Ticket ---
-            new_ticket = generate_ticket(pipeline)
+            new_ticket = generate_ticket_safe(pipeline)
+            if new_ticket is None:
+                continue
             print("\nNew ticket generated:")
             for idx, line in enumerate(new_ticket, 1):
                 print(f"Line {idx}: {line['line']} | Powerball: {line['powerball']}")

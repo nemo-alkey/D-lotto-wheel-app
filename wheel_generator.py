@@ -12,6 +12,7 @@ Usage:
 
 import itertools
 import logging
+import math
 import random
 import sqlite3
 from collections import Counter
@@ -63,6 +64,7 @@ def generate_abbreviated_wheel(
     exclude_numbers: list[int] | None = None,
     sum_range: tuple[int, int] | None = None,
     verbose: bool = False,
+    metadata: dict | None = None,
 ) -> tuple[list[tuple[int, ...]], str]:
     """Generate an abbreviated wheel using greedy set covering.
 
@@ -97,6 +99,16 @@ def generate_abbreviated_wheel(
             returned description carries an EXPLICIT partial-coverage
             warning — the guarantee is never silently dropped (B1/M4 fix).
         verbose: Print progress info to stderr.
+        metadata: Optional OUT-parameter (Batch C / B1 carry-forward). When a
+            dict is passed it is filled with machine-readable wheel metadata
+            so UIs can surface the partial-coverage WARNING via st.warning
+            instead of parsing the description string:
+              heuristic (bool)        — randomised large-pool path, no cover proof
+              guaranteed (bool)       — covering guarantee actually holds
+              partial_coverage (bool) — some triggers uncovered / no proof
+              covered, total_triggers, uncovered (int) — greedy cover counts
+              reason (str | None)     — why coverage is partial, when known
+            The (tickets, desc) return contract is unchanged.
 
     Returns:
         (list of 6-number ticket tuples, guarantee description string).
@@ -105,6 +117,20 @@ def generate_abbreviated_wheel(
         ValueError: If the pool contains non-integers or numbers outside
             1..LOTTO_POOL_SIZE, or the guarantee string is invalid.
     """
+    def _fill(**fields) -> None:
+        if metadata is not None:
+            metadata.update(fields)
+
+    _fill(
+        heuristic=False,
+        guaranteed=False,
+        partial_coverage=False,
+        covered=0,
+        total_triggers=0,
+        uncovered=0,
+        reason=None,
+    )
+
     # --- B1 (M4): validate the base pool at entry ---
     for n in numbers:
         if isinstance(n, bool) or not isinstance(n, Integral):
@@ -141,9 +167,11 @@ def generate_abbreviated_wheel(
         desc = (
             f"Need at least {trigger_match} numbers in your pool " f"for the {guarantee} guarantee."
         )
+        _fill(partial_coverage=True, reason="pool too small for the requested guarantee")
         return [], desc
     if pool_size < ticket_size:
         desc = f"Need at least {ticket_size} numbers to generate tickets."
+        _fill(partial_coverage=True, reason="pool too small to form a ticket")
         return [], desc
 
     desc = _guarantee_description(guarantee, pool_size)
@@ -168,7 +196,10 @@ def generate_abbreviated_wheel(
         all_tickets = list(itertools.combinations(nums, ticket_size))
         n = len(all_tickets)
         if n <= max_tickets:
+            n_trig = math.comb(pool_size, trigger_match)
+            _fill(guaranteed=True, covered=n_trig, total_triggers=n_trig)
             return all_tickets, desc
+        _fill(partial_coverage=True, reason="max_tickets cap reached — full wheel exceeds limit")
         return [], (
             f"Full wheel requires {n} tickets (exceeds {max_tickets} limit). "
             f"Reduce your pool size."
@@ -186,6 +217,11 @@ def generate_abbreviated_wheel(
 
     # --- Heuristic fallback for very large pools ---
     if pool_size > 20:
+        _fill(
+            heuristic=True,
+            partial_coverage=True,
+            reason="heuristic wheel — no verified covering guarantee",
+        )
         return _heuristic_wheel(nums, win_match, trigger_match, max_tickets, desc, verbose)
 
     # --- Build fast index: ticket -> set of trigger combos it covers ---
@@ -204,6 +240,7 @@ def generate_abbreviated_wheel(
             ticket_coverage.append((ticket, covered))
 
     if not ticket_coverage:
+        _fill(partial_coverage=True, reason="no candidate tickets can cover the triggers")
         return [], f"No tickets can cover {trigger_match}-combos from this pool."
 
     # --- Albert sum-range filter (optional) ---
@@ -223,6 +260,10 @@ def generate_abbreviated_wheel(
                 hi_sum,
             )
         if not ticket_coverage:
+            _fill(
+                partial_coverage=True,
+                reason="sum-range filter removed every candidate ticket",
+            )
             return [], (
                 f"Sum-range filter ({lo_sum}–{hi_sum}) removed every candidate "
                 f"ticket — widen the range or pick different pool numbers."
@@ -300,6 +341,17 @@ def generate_abbreviated_wheel(
             f"{len(uncovered)} uncovered ({reason}). "
             f"The stated guarantee does NOT hold for the uncovered combinations."
         )
+    else:
+        reason = None
+
+    _fill(
+        covered=n_covered,
+        total_triggers=n_triggers,
+        uncovered=len(uncovered),
+        partial_coverage=bool(uncovered),
+        guaranteed=not uncovered,
+        reason=reason,
+    )
 
     return selected_tickets, desc
 

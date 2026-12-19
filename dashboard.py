@@ -615,17 +615,24 @@ with tabs[0]:
                         bonus_df["Probability"] = bonus_df["Probability"].apply(
                             lambda x: f"{x:.4%}"
                         )
-                        bonus_df.index = cast(Any, range(1, 6))
+                        bonus_df.index = cast(Any, range(1, len(bonus_df) + 1))
                         bonus_df.index.name = "Rank"
                         st.table(bonus_df)
 
                     # --- Powerball ---
                     st.markdown("#### Top 3 Powerballs")
-                    pb_df = pd.DataFrame(preds["powerball"], columns=["PB", "Probability"])
-                    pb_df["Probability"] = pb_df["Probability"].apply(lambda x: f"{x:.4%}")
-                    pb_df.index = cast(Any, range(1, 4))
-                    pb_df.index.name = "Rank"
-                    st.table(pb_df)
+                    # Batch C (B2 carry-forward): no era-valid PB history ->
+                    # "no data", never a zero/None table; short lists must not
+                    # crash the index assignment.
+                    pb_rows = preds["powerball"]
+                    if not pb_rows or all(prob <= 0 for _n, prob in pb_rows):
+                        st.info("No Powerball data available (no era-valid Powerball history).")
+                    else:
+                        pb_df = pd.DataFrame(pb_rows, columns=["PB", "Probability"])
+                        pb_df["Probability"] = pb_df["Probability"].apply(lambda x: f"{x:.4%}")
+                        pb_df.index = cast(Any, range(1, len(pb_df) + 1))
+                        pb_df.index.name = "Rank"
+                        st.table(pb_df)
 
                     # --- Current weights ---
                     st.caption(
@@ -1602,6 +1609,7 @@ with tabs[1]:
                     n for n in block_constraints["avoid_numbers"] if n not in prefer_set
                 )
             with st.spinner("Generating wheel…"):
+                wheel_meta: dict = {}
                 tickets, guarantee_desc = generate_abbreviated_wheel(
                     nums,
                     guarantee,
@@ -1611,6 +1619,7 @@ with tabs[1]:
                     exclude_numbers=exclude_merge or None,
                     sum_range=sum_range_param,
                     verbose=False,
+                    metadata=wheel_meta,
                 )
 
             if not tickets:
@@ -1620,13 +1629,28 @@ with tabs[1]:
             # Results
             st.success(f"**{len(tickets)}** tickets generated")
 
+            # Batch C (B1 carry-forward): guarantee honesty from machine-readable
+            # wheel metadata. Heuristic wheels (>20 numbers) carry NO covering
+            # guarantee; partial coverage must be flagged, never advertised as
+            # a plain guarantee.
+            if wheel_meta.get("heuristic"):
+                guarantee_label = "None (heuristic)"
+            elif wheel_meta.get("partial_coverage"):
+                guarantee_label = f"{guarantee} (partial)"
+            else:
+                guarantee_label = guarantee
+
             overview_cols = st.columns([2, 2, 2, 2], gap="medium")
             overview_cols[0].metric("Tickets", len(tickets))
             overview_cols[1].metric("Cost", f"${len(tickets) * 1.50:.2f}")
             overview_cols[2].metric("Pool size", f"{len(set(nums))} numbers")
-            overview_cols[3].metric("Guarantee", guarantee)
+            overview_cols[3].metric("Guarantee", guarantee_label)
 
-            st.info(guarantee_desc)
+            # Surface the partial-coverage WARNING as st.warning (not st.info).
+            if wheel_meta.get("partial_coverage"):
+                st.warning(guarantee_desc)
+            else:
+                st.info(guarantee_desc)
 
             # --- Bonus hot-zone coverage ---
             try:

@@ -1,13 +1,14 @@
 import itertools
 import random
-import sqlite3
 import time
 from collections import Counter
 from pathlib import Path
 
 import streamlit as st
 
-from powerball_rules import POWERBALL_MAX_NEW
+from powerball_rules import LOTTO_NUMBERS_PER_DRAW, POWERBALL_MAX_NEW
+
+import abbreviated_wheel_core as core
 
 # ── Page config ─────────────────────────────────────────────────────────
 st.set_page_config(
@@ -17,74 +18,60 @@ st.set_page_config(
 )
 
 # ── Constants ───────────────────────────────────────────────────────────
-LOTTO_MIN, LOTTO_MAX = 1, 40
-TICKET_SIZE = 6
-PB_MIN, PB_MAX = 1, POWERBALL_MAX_NEW
+# Pool/draw rules come from powerball_rules via the core module (Batch C).
+LOTTO_MIN, LOTTO_MAX = core.LOTTO_MIN, core.LOTTO_MAX  # 1..LOTTO_POOL_SIZE
+TICKET_SIZE = LOTTO_NUMBERS_PER_DRAW
+PB_MIN, PB_MAX = core.PB_MIN, POWERBALL_MAX_NEW
 COST_PER_LINE = 0.70
 DB_PATH = Path.cwd() / "data" / "lotto.db"
 
 
 # ── Database helpers ────────────────────────────────────────────────────
+# Thin cached wrappers over the pure core logic. Cache keys include the DB
+# path so different databases never share cached statistics. All DB access
+# is read-only (core opens mode=ro); the live DB is never written.
 @st.cache_data(ttl=300)
+def get_main_frequencies(db_path: str) -> Counter:
+    return core.main_frequencies_from_db(db_path)
+
+
+@st.cache_data(ttl=300)
+def _hot_numbers_cached(db_path: str, top_n: int) -> list[int]:
+    freq = get_main_frequencies(db_path)
+    return core.rank_hot(freq, list(range(LOTTO_MIN, LOTTO_MAX + 1)))[:top_n]
+
+
 def get_hot_numbers(top_n: int = 40) -> list[int]:
-    if not DB_PATH.exists():
-        return []
-    conn = sqlite3.connect(str(DB_PATH.resolve()), timeout=10)
-    rows = conn.execute("SELECT numbers FROM draws").fetchall()
-    conn.close()
-    freq = Counter()
-    for (nums_str,) in rows:
-        freq.update(int(x) for x in nums_str.split(","))
-    return [n for n, _ in freq.most_common(top_n)]
+    return _hot_numbers_cached(str(DB_PATH.resolve()), top_n)
 
 
 @st.cache_data(ttl=300)
-def get_hot_powerball() -> int:
-    if not DB_PATH.exists():
-        return random.randint(PB_MIN, PB_MAX)
-    conn = sqlite3.connect(str(DB_PATH.resolve()), timeout=10)
-    rows = conn.execute("SELECT powerball FROM draws").fetchall()
-    conn.close()
-    freq = Counter(pb for (pb,) in rows if pb is not None)
-    return freq.most_common(1)[0][0] if freq else random.randint(PB_MIN, PB_MAX)
+def _hot_powerball_cached(db_path: str) -> int | None:
+    return core.hot_powerball_from_db(db_path)
+
+
+def get_hot_powerball() -> int | None:
+    """Era-valid hot Powerball, or None when no valid PB history exists.
+
+    C1 (M10): pre-launch pb=0 rows are excluded (powerball_rules era helpers
+    in the core); never returns 0 and never substitutes a random number.
+    """
+    return _hot_powerball_cached(str(DB_PATH.resolve()))
 
 
 # ── Pool generation ─────────────────────────────────────────────────────
 def generate_pool(
     pool_size: int, strategy: str, include: list[int], exclude: list[int]
 ) -> list[int]:
-    available = [n for n in range(LOTTO_MIN, LOTTO_MAX + 1) if n not in exclude]
-    include = [n for n in include if n in available]
-    if len(include) > pool_size:
-        raise ValueError("Too many included numbers")
-    remaining = [n for n in available if n not in include]
-    needed = pool_size - len(include)
+    """Thin wrapper over the Batch C core (frequency-aware, dedupe-safe).
 
-    if strategy == "hot":
-        hot = get_hot_numbers(LOTTO_MAX)
-        candidates = [n for n in hot if n in remaining]
-        pool = include + candidates[:needed]
-    elif strategy == "cold":
-        hot = set(get_hot_numbers(LOTTO_MAX))
-        cold = [n for n in remaining if n not in hot]
-        pool = include + cold[:needed]
-    elif strategy == "balanced":
-        pool = include
-        sources = [remaining, remaining[::-1], remaining[::2], remaining[1::2]]
-        idx = 0
-        while len(pool) < pool_size and idx < 2000:
-            src = sources[idx % len(sources)]
-            pos = idx // len(sources)
-            if pos < len(src) and src[pos] not in pool:
-                pool.append(src[pos])
-            idx += 1
-    else:
-        pool = include + random.sample(remaining, needed)
-
-    if len(pool) < pool_size:
-        extras = [n for n in remaining if n not in pool]
-        pool += random.sample(extras, pool_size - len(pool))
-    return sorted(pool[:pool_size])
+    C2 (M10): "cold" now ranks genuinely least-frequent numbers instead of
+    'not in the hot set' (which was empty on full history and silently
+    degenerated to random). C3: include is deduped/range/count-validated and
+    the pool never contains duplicate numbers.
+    """
+    freq = get_main_frequencies(str(DB_PATH.resolve()))
+    return core.generate_pool(pool_size, strategy, include, exclude, freq=freq)
 
 
 # ── Core greedy set-cover algorithm ─────────────────────────────────────
@@ -237,7 +224,10 @@ with col2:
         powerball = st.number_input("Fixed Powerball", min_value=1, max_value=PB_MAX, value=7)
     elif pb_option == "Hot number":
         powerball = get_hot_powerball()
-        st.caption(f"Hot Powerball: **{powerball}**")
+        if powerball is None:
+            st.caption("Hot Powerball: **no data** (no era-valid Powerball history)")
+        else:
+            st.caption(f"Hot Powerball: **{powerball}**")
     elif pb_option == "Random":
         powerball = random.randint(PB_MIN, PB_MAX)
         st.caption(f"Random Powerball: **{powerball}**")
@@ -251,22 +241,25 @@ with col2:
 # ── Parse inputs ────────────────────────────────────────────────────────
 include = []
 exclude = []
+input_error = None
 try:
     if include_str:
-        include = [int(x.strip()) for x in include_str.split(",") if x.strip().isdigit()]
+        include = core.dedupe_numbers(core.parse_number_list(include_str))
     if exclude_str:
-        exclude = [int(x.strip()) for x in exclude_str.split(",") if x.strip().isdigit()]
-except ValueError:
-    st.error("Invalid number format. Use comma-separated integers.")
-
-invalid = [n for n in include + exclude if not (LOTTO_MIN <= n <= LOTTO_MAX)]
-if invalid:
-    st.error(f"Numbers must be between {LOTTO_MIN} and {LOTTO_MAX}. Invalid: {invalid}")
+        exclude = core.dedupe_numbers(core.parse_number_list(exclude_str))
+    core.validate_numbers(include, "Force-include numbers")
+    core.validate_numbers(exclude, "Exclude numbers")
+except ValueError as e:
+    input_error = str(e)
+    st.error(input_error)
 
 # ── Generation ──────────────────────────────────────────────────────────
 st.divider()
 
 if st.button("🚀 Generate Wheel", type="primary", use_container_width=True):
+    if input_error:
+        # Invalid force-include/exclude input: clear error above, no generation.
+        st.stop()
     if len(include) > pool_size:
         st.error(f"Cannot force-include {len(include)} numbers in a pool of {pool_size}.")
         st.stop()

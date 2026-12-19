@@ -907,6 +907,15 @@ def export_wheel(name: str, output_path: str, fmt: str = "standard") -> None:
 # ---------- 6. Predict Command ----------
 
 
+def _fmt_pb(pb: int | None) -> str:
+    """Render a predicted Powerball for display.
+
+    Batch C (B2 carry-forward): Prediction.powerball may be None when there
+    is no era-valid PB history — render "—", never 0 or the string "None".
+    """
+    return "—" if pb is None else str(pb)
+
+
 def predict_cmd(
     draws: list[tuple[list[int], int, int, str]], weights: list[float] | None = None
 ) -> None:
@@ -937,7 +946,7 @@ def predict_cmd(
         result = method(draws)
         top3 = result["numbers"][:3]
         print(
-            f"  {name:<18s}  {', '.join(f'{n:02d}' for n in top3):>10s}  |  PB {result['powerball']}"
+            f"  {name:<18s}  {', '.join(f'{n:02d}' for n in top3):>10s}  |  PB {_fmt_pb(result['powerball'])}"
         )
 
     ensemble_result = ensemble(draws, weights)
@@ -959,7 +968,7 @@ def predict_cmd(
 
     print()
     print("  === Ensemble Prediction ===")
-    print(f"  Numbers:    {', '.join(f'{n:02d}' for n in nums)}  |  PB {pb}")
+    print(f"  Numbers:    {', '.join(f'{n:02d}' for n in nums)}  |  PB {_fmt_pb(pb)}")
     print(f"  Sum:        {s}  (range {low_sum}–{high_sum})")
     print(f"  Pos/Neg:    {n_pos:>2d}+ / {n_neg:>2d}-")
     print(f"  Odd/Even:   {odd}o / {even}e")
