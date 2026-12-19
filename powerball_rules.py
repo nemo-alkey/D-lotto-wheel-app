@@ -15,7 +15,7 @@ Draws before POWERBALL_CHANGE_DATE are valid only with Powerball 1-10;
 draws on or after it are valid with Powerball 1-14.
 
 Historical era (verified via scripts/analysis/verify_pool_change.py): the
-Powerball pool was 1-8 from its August 2001 launch through 2007, then expanded
+Powerball pool was 1-8 from its February 2001 launch through 2007, then expanded
 to 1-10 around the start of 2008. The full pre-2026 history shows a PB 9/10
 deficit (chi-square p=0.0001), but restricting to 2008+ is uniform over 1-10
 (p=0.54) and over 1-8 (p=0.49) — so that deficit is a legitimate era, not data
@@ -32,6 +32,18 @@ from datetime import date, datetime
 
 #: First draw under the new (1-14 Powerball) rules.
 POWERBALL_CHANGE_DATE = date(2026, 9, 16)
+
+#: First draw WITH Powerball (C4, audit 2026-12-15). Verified against the
+#: stored history: the last pb=0 ("no Powerball") draw is 2001-02-10 and the
+#: first pb>0 draw is 2001-02-17. Before this date, powerball=0 is the
+#: legitimate representation; on/after it, Powerball must be 1..era max.
+POWERBALL_LAUNCH_DATE = date(2001, 2, 17)
+
+#: NZ Lotto main-game format (C4): 6 distinct numbers from 1-40, stable
+#: across the entire stored history (1987-2026, verified against all rows).
+#: The bonus ball is always present, 1-40, and never one of the main numbers.
+LOTTO_POOL_SIZE = 40
+LOTTO_NUMBERS_PER_DRAW = 6
 
 #: Maximum Powerball value in each era.
 POWERBALL_MAX_OLD = 10

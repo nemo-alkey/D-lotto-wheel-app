@@ -24,16 +24,18 @@ from typing import Any, cast
 # Div 5: 4 main
 # Div 6: 3 main + bonus
 # Div 7: 3 main
-
-DIVISION_RULES = {
-    1: {"main": 6, "bonus": False},
-    2: {"main": 5, "bonus": True},
-    3: {"main": 5, "bonus": False},
-    4: {"main": 4, "bonus": True},
-    5: {"main": 4, "bonus": False},
-    6: {"main": 3, "bonus": True},
-    7: {"main": 3, "bonus": False},
-}
+#
+# C3b fix (audit 2026-12-15 finding class C2): the private DIVISION_RULES
+# table was REMOVED. Its exact-(main, bonus) matching scored a 6-main ticket
+# with bonus_matched=True as a no-win (official rules: 6 main = Div 1
+# regardless of the bonus — the bonus never demotes a 6-match). Division
+# resolution now delegates to the official oracle
+# prize_calculator.resolve_divisions (Lotto component; Powerball is not
+# modelled in this module). Equivalence for every (matches, bonus) pair in
+# both eras is enforced by
+# tests/unit/test_backtest_sampling.py::TestBonusImpactResolverEquivalence.
+# Fallback prize maps only supply prize AMOUNTS; they never override
+# division resolution.
 
 
 # ---------------------------------------------------------------------------
@@ -78,18 +80,24 @@ class BonusImpactReport:
 
 
 def check_division(main_matches: int, bonus_matched: bool) -> int | None:
-    """Return division number (1-7) or None."""
-    for div, rule in DIVISION_RULES.items():
-        if main_matches == rule["main"] and bonus_matched == rule["bonus"]:
-            return div
-    return None
+    """Return the official Lotto division (1-7) or None.
+
+    Delegates to prize_calculator.resolve_divisions (Lotto component,
+    pb_hit=False — Powerball is not modelled here). 6 main matches win
+    Division 1 regardless of the bonus (C3b fix).
+    """
+    from prize_calculator import resolve_divisions
+
+    lotto_div, _pb_div = resolve_divisions(main_matches, bonus_matched, False)
+    return lotto_div
 
 
 def check_division_without_bonus(main_matches: int) -> int | None:
     """Division if bonus ball is ignored entirely (Standard Lotto rules)."""
-    # Without bonus: 6=Div1, 5=Div3, 4=Div5, 3=Div7
-    mapping = {6: 1, 5: 3, 4: 5, 3: 7}
-    return mapping.get(main_matches)
+    from prize_calculator import resolve_divisions
+
+    lotto_div, _pb_div = resolve_divisions(main_matches, False, False)
+    return lotto_div
 
 
 def evaluate_ticket(
@@ -163,12 +171,9 @@ def what_if_bonus_override(
     main_matches = len(set(ticket) & set(drawn_main))
     bonus_matched = force_bonus_match  # override
 
-    # Recompute division with forced bonus status
-    div = None
-    for d, rule in DIVISION_RULES.items():
-        if main_matches == rule["main"] and bonus_matched == rule["bonus"]:
-            div = d
-            break
+    # Recompute division with forced bonus status (official oracle; a
+    # 6-match stays Div 1 even with forced bonus — C3b fix).
+    div = check_division(main_matches, bonus_matched)
 
     div_no_bonus = check_division_without_bonus(main_matches)
     prize = prize_lookup.get(cast(int, div), 0.0) if prize_lookup else 0.0
@@ -234,14 +239,10 @@ def run_bonus_impact_backtest(
     ):
         lookup = historical_prizes[i] if historical_prizes else prize_lookup
         if force_bonus_match:
-            results = []
-            for t in tickets:
-                r = what_if_bonus_override(t, main, bonus, True, lookup)
-                if r.main_matches == 6 and r.division is None:
-                    # 6 main matches always win Div 1; bonus is irrelevant
-                    r.division = 1
-                    r.prize = lookup.get(1, 0.0) if lookup else 0.0
-                results.append(r)
+            # C3b: the old ad-hoc "6-match with forced bonus -> Div 1" patch
+            # is redundant — check_division now resolves (6, True) to Div 1
+            # via the official oracle.
+            results = [what_if_bonus_override(t, main, bonus, True, lookup) for t in tickets]
         else:
             results = evaluate_draw(tickets, main, bonus, lookup)
 

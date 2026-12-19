@@ -43,7 +43,13 @@ class WheelOptimizerGA:
     quick : bool
         Quick Mode (faster, less optimal): use 5,000 Monte Carlo
         simulations per fitness evaluation instead of 50,000.
-    """
+        seed : int or None
+            Seed for the LOCAL random.Random used for individuals, mutation,
+            crossover and tournament selection, and propagated to
+            simulate_bonus_ev (C3 fix, audit 2026-12-15). Equal seeds give
+            reproducible runs; None keeps unseeded behaviour. No global random
+            state is touched.
+        """
 
     FULL_SIMS = 50_000
     QUICK_SIMS = 5_000
@@ -54,11 +60,18 @@ class WheelOptimizerGA:
         population_size: int = 50,
         generations: int = 30,
         quick: bool = False,
+        seed: int | None = None,
     ):
         self.conn = conn
+        # D (m13): a zero/negative population used to crash later with a
+        # bare max([]) ValueError — reject it up front with a clear message.
+        if population_size < 1:
+            raise ValueError(f"population_size must be >= 1, got {population_size}")
         self.pop_size = population_size
         self.generations = generations
         self.quick = quick
+        self.seed = seed
+        self._rng = random.Random(seed)
         self.num_sims = self.QUICK_SIMS if quick else self.FULL_SIMS
         self.population: list[dict[str, Any]] = []
         self.best_individual: dict[str, Any] | None = None
@@ -69,30 +82,30 @@ class WheelOptimizerGA:
     def _random_individual(self) -> dict[str, Any]:
         """Generate a random parameter set."""
         return {
-            "pool_size": random.randint(8, 20),
-            "positive_ratio": round(random.uniform(0.4, 0.8), 2),
-            "max_overlap": random.randint(1, 4),
-            "require_attraction": random.choice([True, False]),
-            "include_bonus_coverage": random.choice([True, False]),
+            "pool_size": self._rng.randint(8, 20),
+            "positive_ratio": round(self._rng.uniform(0.4, 0.8), 2),
+            "max_overlap": self._rng.randint(1, 4),
+            "require_attraction": self._rng.choice([True, False]),
+            "include_bonus_coverage": self._rng.choice([True, False]),
         }
 
     def _mutate(self, ind: dict[str, Any]) -> dict[str, Any]:
         """Mutate an individual with small perturbations."""
         mutant = deepcopy(ind)
-        if random.random() < 0.3:
+        if self._rng.random() < 0.3:
             mutant["pool_size"] = max(
-                8, min(20, mutant["pool_size"] + random.choice([-2, -1, 1, 2]))
+                8, min(20, mutant["pool_size"] + self._rng.choice([-2, -1, 1, 2]))
             )
-        if random.random() < 0.3:
+        if self._rng.random() < 0.3:
             mutant["positive_ratio"] = round(
-                max(0.4, min(0.8, mutant["positive_ratio"] + random.uniform(-0.1, 0.1))),
+                max(0.4, min(0.8, mutant["positive_ratio"] + self._rng.uniform(-0.1, 0.1))),
                 2,
             )
-        if random.random() < 0.3:
-            mutant["max_overlap"] = max(1, min(4, mutant["max_overlap"] + random.choice([-1, 1])))
-        if random.random() < 0.2:
+        if self._rng.random() < 0.3:
+            mutant["max_overlap"] = max(1, min(4, mutant["max_overlap"] + self._rng.choice([-1, 1])))
+        if self._rng.random() < 0.2:
             mutant["require_attraction"] = not mutant["require_attraction"]
-        if random.random() < 0.2:
+        if self._rng.random() < 0.2:
             mutant["include_bonus_coverage"] = not mutant["include_bonus_coverage"]
         return mutant
 
@@ -100,7 +113,7 @@ class WheelOptimizerGA:
         """Uniform crossover between two parents."""
         child: dict[str, Any] = {}
         for key in a:
-            child[key] = a[key] if random.random() < 0.5 else b[key]
+            child[key] = a[key] if self._rng.random() < 0.5 else b[key]
         return child
 
     # ------------------------------------------------------------------
@@ -128,20 +141,26 @@ class WheelOptimizerGA:
 
     # ------------------------------------------------------------------
     def _fitness(self, ind: dict[str, Any]) -> float:
-        """Compute fitness = EV with bonus via simulate_bonus_ev."""
+        """Compute fitness = EV with bonus via simulate_bonus_ev.
+
+        The GA seed is propagated to the simulation (C3 fix): with a seed,
+        every fitness evaluation shares the same legal draw stream —
+        deterministic AND a fair common-random-numbers comparison across
+        individuals.
+        """
         tickets = self._build_wheel(ind)
         if not tickets:
             return 0.0
 
         from backtest import simulate_bonus_ev
 
-        result = simulate_bonus_ev(tickets, num_sims=self.num_sims)
+        result = simulate_bonus_ev(tickets, num_sims=self.num_sims, seed=self.seed)
         return float(result["ev_with_bonus"])
 
     # ------------------------------------------------------------------
     def _tournament_select(self, fitnesses: list[float], k: int = 3) -> int:
         """Tournament selection: pick k random, return index of best."""
-        candidates = random.sample(range(len(self.population)), k=min(k, len(self.population)))
+        candidates = self._rng.sample(range(len(self.population)), k=min(k, len(self.population)))
         return max(candidates, key=lambda i: fitnesses[i])
 
     # ------------------------------------------------------------------
@@ -176,7 +195,7 @@ class WheelOptimizerGA:
                     "generation": gen + 1,
                     "best_fitness": round(self.best_fitness, 4),
                     "avg_fitness": round(avg_fit, 4),
-                    "max_fitness": round(max(fitnesses), 4),
+                    "max_fitness": round(max(fitnesses), 4) if fitnesses else 0.0,
                 }
             )
 
@@ -218,6 +237,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--population", type=int, default=30)
     parser.add_argument("--generations", type=int, default=10)
+    parser.add_argument("--seed", type=int, default=None, help="RNG seed for reproducible runs")
     args = parser.parse_args()
 
     conn = sqlite3.connect(DB_PATH)
@@ -227,6 +247,7 @@ if __name__ == "__main__":
             population_size=args.population,
             generations=args.generations,
             quick=args.quick,
+            seed=args.seed,
         )
         result = ga.evolve()
     finally:

@@ -5,8 +5,10 @@ Project: Lotto Generator
 Purpose:
     Deep learning prediction pipeline for lottery probabilities:
         - 40 main numbers
-        - 10 Powerball numbers
-    Output is always shape (50,), compatible with the ticket generator.
+        - era-aware Powerball pool (10 pre-2026-09-16, 14 after)
+    Output width is NUM_MAIN + NUM_POWERBALL (54 in the current era).
+    A legacy width-50 (pre-era) vector is explicitly mapped by the ticket
+    generator, never silently discarded (B2/M7).
 
 Design:
     This module does NOT assume determinism.
@@ -56,7 +58,7 @@ NUM_MAIN = 40  # Main number count (1..40)
 from era_features import powerball_pool_size
 
 NUM_POWERBALL = powerball_pool_size()  # era-aware: 10 pre-2026-09-16, 14 after
-NUM_TOTAL = NUM_MAIN + NUM_POWERBALL  # Total output width (50)
+NUM_TOTAL = NUM_MAIN + NUM_POWERBALL  # Total output width (54 in the current era)
 
 # Training configuration
 EPOCH_SIZE = 60  # Number of training epochs for the NN

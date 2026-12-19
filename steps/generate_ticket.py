@@ -36,6 +36,7 @@ from block_analysis import validate_positional_ranges
 # Ticket configuration
 # =========================
 from era_features import powerball_pool_size
+from powerball_rules import POWERBALL_MAX_OLD
 
 NUM_MAIN_NUMBERS = 40  # Total count of possible main numbers (1..40)
 NUM_POWERBALLS = powerball_pool_size()  # era-aware: 10 pre-2026-09-16, 14 after
@@ -68,6 +69,7 @@ PB_USAGE_PENALTY = 0.60  # Multiplicative penalty per prior usage of a Powerball
 MAX_OVERLAP_MAIN = 2  # Maximum allowed shared main numbers with any previous line
 MAX_SAME_POWERBALL = 2  # Maximum number of times a Powerball value may appear
 MAX_RESAMPLE_TRIES = 300  # Maximum attempts to find a valid line before fallback
+FALLBACK_RESAMPLE_TRIES = 1000  # B1 (M5): the fallback gets its own bounded budget
 
 
 # =========================
@@ -144,13 +146,34 @@ def generate_ticket(
     predictions = pipeline.get_data(
         "deep_learning_predictions"
     )  # Retrieve model output from pipeline
-    expected_len = NUM_MAIN_NUMBERS + NUM_POWERBALLS  # Expected vector length (40 + 10)
+    expected_len = NUM_MAIN_NUMBERS + NUM_POWERBALLS  # era-aware: 40 + 10 pre-2026-09-16, 40 + 14 after
 
     # ---------------------------------------------
     # Safety fallback if predictions missing/invalid
     # ---------------------------------------------
 
-    if predictions is None or len(predictions) != expected_len:  # Validate prediction vector
+    if (
+        predictions is not None
+        and len(predictions) == NUM_MAIN_NUMBERS + POWERBALL_MAX_OLD
+        and NUM_POWERBALLS > POWERBALL_MAX_OLD
+    ):
+        # B2 (M7): a width-50 vector is a PRE-ERA model (40 mains + 10 PB).
+        # Retain and explicitly map it instead of silently discarding to
+        # uniform: keep the 40 main probabilities and the 1-10 PB masses,
+        # and give the four new balls (11-14) the mean pre-era PB mass
+        # (no information exists for them). safe_norm renormalises below.
+        print(
+            "Width-50 (pre-era) model output detected: explicitly mapping "
+            "10 Powerball bins onto the current 14-ball pool (new balls get "
+            "the mean pre-era mass)."
+        )
+        predictions = np.asarray(predictions, dtype=float)
+        pb_old = predictions[NUM_MAIN_NUMBERS:]
+        pb_new = np.concatenate([pb_old, np.full(NUM_POWERBALLS - POWERBALL_MAX_OLD, pb_old.mean())])
+        predictions = np.concatenate([predictions[:NUM_MAIN_NUMBERS], pb_new])
+        base_main_prob = safe_norm(predictions[:NUM_MAIN_NUMBERS])
+        base_pb_prob = safe_norm(predictions[NUM_MAIN_NUMBERS:])
+    elif predictions is None or len(predictions) != expected_len:  # Validate prediction vector
         print("Missing or invalid predictions. Using uniform fallback.")
 
         base_main_prob = (
@@ -252,25 +275,59 @@ def generate_ticket(
             break  # Exit resampling loop
 
         # -----------------------------------------
-        # Absolute fallback (extremely rare)
+        # Absolute fallback (extremely rare) — B1 (M5) fix: the fallback must
+        # obey the SAME hard constraints as the normal path (overlap/PB caps,
+        # block ranges, sum range). It rejection-samples from the base
+        # distribution with its own bounded budget and NEVER emits a
+        # violating ticket; if the constraints are unsatisfiable it raises
+        # explicitly instead.
         # -----------------------------------------
 
         if chosen_main is None or chosen_pb is None:  # If no valid candidate found
-            chosen_main = sorted(
-                np.random.choice(
-                    np.arange(1, NUM_MAIN_NUMBERS + 1),
-                    size=NUM_PER_LINE,
-                    replace=False,
-                    p=base_main_prob,  # Sample directly from learned distribution
+            for _ in range(FALLBACK_RESAMPLE_TRIES):
+                cand_main = sorted(
+                    np.random.choice(
+                        np.arange(1, NUM_MAIN_NUMBERS + 1),
+                        size=NUM_PER_LINE,
+                        replace=False,
+                        p=base_main_prob,
+                    )
                 )
-            )
+                cand_pb = int(
+                    np.random.choice(
+                        np.arange(1, NUM_POWERBALLS + 1),
+                        p=base_pb_prob,
+                    )
+                )
 
-            chosen_pb = int(
-                np.random.choice(
-                    np.arange(1, NUM_POWERBALLS + 1),
-                    p=base_pb_prob,  # Sample directly from learned distribution
+                if pb_usage[cand_pb - 1] >= MAX_SAME_POWERBALL:
+                    continue
+                if any(
+                    _overlap_count(cand_main, prev["line"]) > MAX_OVERLAP_MAIN
+                    for prev in ticket
+                ):
+                    continue
+                if block_ranges is not None and not validate_positional_ranges(
+                    cand_main, block_ranges, min_positions=4
+                ):
+                    continue
+                if dynamic_sum_range_tuple is not None:
+                    min_sum, max_sum = dynamic_sum_range_tuple
+                    if not (min_sum <= sum(cand_main) <= max_sum):
+                        continue
+
+                chosen_main = cand_main
+                chosen_pb = cand_pb
+                break
+
+            if chosen_main is None or chosen_pb is None:
+                raise RuntimeError(
+                    "generate_ticket: no line satisfies the hard constraints "
+                    f"(overlap<={MAX_OVERLAP_MAIN}, PB cap<={MAX_SAME_POWERBALL}, "
+                    "block/sum ranges) after "
+                    f"{MAX_RESAMPLE_TRIES}+{FALLBACK_RESAMPLE_TRIES} attempts. "
+                    "Relax the constraints; a violating ticket is never emitted."
                 )
-            )
 
         # -----------------------------------------
         # Commit accepted line
@@ -294,3 +351,19 @@ def generate_ticket(
 
     save_current_ticket(ticket)  # Persist ticket to storage
     return ticket  # Return ticket to caller
+
+
+def generate_ticket_safe(pipeline: DataPipeline) -> list[dict[str, Any]] | None:
+    """Generate a ticket, surfacing hard-constraint failure as a clear error.
+
+    Batch C (B1 carry-forward): generate_ticket raises RuntimeError when no
+    line satisfies the hard constraints (it never emits a violating ticket).
+    Callers (the CLI ticket path in main.py) must show a friendly message —
+    not a traceback — and skip the ticket display. Returns None on failure.
+    """
+    try:
+        return generate_ticket(pipeline)
+    except RuntimeError as e:
+        print(f"\n[ERROR] Ticket generation failed: {e}")
+        print("No ticket was emitted. Relax the sum/block constraints and try again.")
+        return None

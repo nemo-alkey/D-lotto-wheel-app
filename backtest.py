@@ -28,7 +28,13 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lotto_wheels import WHEELS, load_draws
-from powerball_rules import POWERBALL_CHANGE_DATE, POWERBALL_MAX_NEW, powerball_era, validate_powerball
+from powerball_rules import (
+    POWERBALL_CHANGE_DATE,
+    POWERBALL_MAX_NEW,
+    powerball_era,
+    powerball_max_for_date,
+    validate_powerball,
+)
 
 #: ISO date of the first new-rules draw (Powerball pool 1-14, Division 8).
 POWERBALL_CHANGE_DATE_ISO = POWERBALL_CHANGE_DATE.isoformat()
@@ -71,48 +77,25 @@ GUARANTEES: dict[str, tuple[str, Any, Any]] = {}
 
 
 def _register_guarantees() -> None:
-    """Populate GUARANTEES from wheel pool + ticket analysis."""
-    for name, (tickets, _pb) in WHEELS.items():
-        pool: set[int] = set()
-        for t in tickets:
-            pool.update(t)
+    """Populate GUARANTEES from the verified WHEEL_GUARANTEES metadata.
 
-        if name == "jackpot7":
+    C1 fix (audit 2026-12-15): claims are no longer hardcoded per wheel name
+    (they overstated the single wheels as 4-if-4 and five-if-six as 5-if-6).
+    They now come from lotto_wheels.WHEEL_GUARANTEES, which the exhaustive
+    unit tests verify against the actual ticket data.
+    """
+    from lotto_wheels import WHEEL_GUARANTEES
 
-            def cond(ov: int) -> bool:
-                return ov >= 6
+    for name in WHEELS:
+        trigger, win, min_tickets, desc = WHEEL_GUARANTEES[name]
 
-            def guar(matches: list[int], ov: int) -> bool:
-                return any(m >= 6 for m in matches)
+        def cond(ov: int, _trigger: int = trigger) -> bool:
+            return ov >= _trigger
 
-            desc = "6-win when all 6 draw numbers are in the pool"
-        elif name == "five-if-six":
-
-            def cond(ov: int) -> bool:
-                return ov >= 6
-
-            def guar(matches: list[int], ov: int) -> bool:
-                return any(m >= 5 for m in matches)
-
-            desc = "5-win when all 6 draw numbers are in the pool"
-        elif name == "double":
-
-            def cond(ov: int) -> bool:
-                return ov >= 4
-
-            def guar(matches: list[int], ov: int) -> bool:
-                return sum(1 for m in matches if m >= 4) >= 2
-
-            desc = "Two 4-wins when 4+ draw numbers are in the pool"
-        else:  # single wheels
-
-            def cond(ov: int) -> bool:
-                return ov >= 4
-
-            def guar(matches: list[int], ov: int) -> bool:
-                return any(m >= 4 for m in matches)
-
-            desc = "4-win when 4+ draw numbers are in the pool"
+        def guar(
+            matches: list[int], ov: int, _win: int = win, _min: int = min_tickets
+        ) -> bool:
+            return sum(1 for m in matches if m >= _win) >= _min
 
         GUARANTEES[name] = (desc, cond, guar)
 
@@ -625,17 +608,88 @@ def compute_analytical_ev(
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Simulated draw generation (C3 fix, audit 2026-12-15)
+# ---------------------------------------------------------------------------
+
+
+def _sample_legal_bonus(rng: np.random.Generator, all_mains: np.ndarray) -> np.ndarray:
+    """Sample a bonus ball uniformly from the 34 numbers NOT in the mains.
+
+    NZ Lotto draws the bonus from the remaining 34 numbers after the 6
+    mains, so P(bonus in mains) == 0 exactly. The previous independent
+    Uniform(1..40) bonus produced illegal draws ~15% of the time (C3).
+
+    Vectorised order-statistic shift: the k-th (0-based) smallest non-main
+    number is k+1 advanced past every main <= it. Processing the sorted
+    mains left-to-right with a running shift is a bijection onto the
+    complement, so the result is uniform without per-row Python loops.
+    """
+    n = all_mains.shape[0]
+    k = rng.integers(0, 34, size=n)
+    bonus = k + 1
+    sorted_mains = np.sort(all_mains, axis=1)
+    for j in range(sorted_mains.shape[1]):
+        bonus = bonus + (bonus >= sorted_mains[:, j])
+    return bonus.astype(np.int32)
+
+
+def _draw_batch(
+    rng: np.random.Generator, bs: int, pb_max: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Generate bs legal simulated draws: (mains, bonus, powerball)."""
+    all_mains = np.empty((bs, 6), dtype=np.int32)
+    for i in range(bs):
+        all_mains[i] = rng.choice(40, size=6, replace=False) + 1
+    all_bonus = _sample_legal_bonus(rng, all_mains)
+    all_pb = rng.integers(1, pb_max + 1, size=bs, dtype=np.int32)
+    return all_mains, all_bonus, all_pb
+
+
+def simulate_draws(
+    num_sims: int, seed: int | None = None, draw_date: str | None = None
+) -> dict[str, Any]:
+    """Generate legal simulated NZ Lotto draws (public, testable surface).
+
+    C3 fix (audit 2026-12-15): the bonus ball is sampled from the 34 numbers
+    excluding the 6 mains (never a main number), and the Powerball range is
+    era-correct: 1-10 before 2026-09-16, 1-14 on/after (``draw_date=None``
+    means the rules currently in force). Uses a LOCAL seeded numpy Generator
+    — no global RNG state — so equal seeds give identical draw sequences.
+
+    Returns
+    -------
+    dict
+        mains (num_sims, 6) int array, bonus (num_sims,), powerball
+        (num_sims,), pb_max (int), draw_date (echoed).
+    """
+    pb_max = powerball_max_for_date(draw_date) if draw_date is not None else POWERBALL_MAX_NEW
+    rng = np.random.default_rng(seed)
+    mains, bonus, pb = _draw_batch(rng, num_sims, pb_max)
+    return {
+        "mains": mains,
+        "bonus": bonus,
+        "powerball": pb,
+        "pb_max": pb_max,
+        "draw_date": draw_date,
+    }
+
+
 def simulate_bonus_ev(
     wheel: Any,
     num_sims: int = 1_000_000,
     conn: Any = None,
     use_pool_allocation: bool = False,
     total_turnover: float | None = None,
+    seed: int | None = None,
+    draw_date: str | None = None,
 ) -> dict[str, Any]:
     """Monte Carlo simulation of bonus ball premium for a wheel.
 
     For each simulated draw, randomly generates 6 main numbers (1-40,
-    without replacement), 1 bonus ball (1-40), and 1 Powerball (1-10; 2008-2026-09-15, 1-14 after).
+    without replacement), 1 LEGAL bonus ball (uniform over the 34 numbers
+    not among the mains), and 1 Powerball from the era-correct range
+    (1-10 before 2026-09-16, 1-14 on/after; draw_date=None = current rules).
     Computes the total prize across all tickets with and without the
     bonus ball matching.  Uses vectorised numpy operations for speed.
 
@@ -656,6 +710,13 @@ def simulate_bonus_ev(
     total_turnover : float or None
         Total ticket sales (NZD) per draw for pool allocation.
         Default: $2,500,000 for Powerball.
+    seed : int or None
+        Seed for the LOCAL numpy Generator (C3 fix). Equal seeds produce
+        identical simulations; None keeps the previous unseeded behaviour.
+    draw_date : str or None
+        Draw date (YYYY-MM-DD) selecting the rule era for the Powerball
+        range and division resolution (Division 8 post-change). None means
+        the rules currently in force.
 
     Returns
     -------
@@ -668,6 +729,8 @@ def simulate_bonus_ev(
     import numpy as np
 
     from prize_calculator import fetch_payouts, resolve_divisions
+
+    pb_max = powerball_max_for_date(draw_date) if draw_date is not None else POWERBALL_MAX_NEW
 
     # --- Resolve wheel ---
     if isinstance(wheel, str):
@@ -707,7 +770,7 @@ def simulate_bonus_ev(
         if total_turnover is None:
             total_turnover = _DEFAULT_PB_TURNOVER
 
-        rng = np.random.default_rng()
+        rng = np.random.default_rng(seed)
         total_with = 0.0
         total_without = 0.0
         upgrade_count = 0
@@ -724,11 +787,7 @@ def simulate_bonus_ev(
             if bs <= 0:
                 break
 
-            all_mains_b = np.empty((bs, 6), dtype=np.int32)
-            for i in range(bs):
-                all_mains_b[i] = rng.choice(40, size=6, replace=False) + 1
-            all_bonus_b = rng.integers(1, 41, size=bs, dtype=np.int32)
-            all_pb_b = rng.integers(1, 11, size=bs, dtype=np.int32)
+            all_mains_b, all_bonus_b, all_pb_b = _draw_batch(rng, bs, pb_max)
             pb_hit_b = all_pb_b == wheel_pb
 
             for sim_idx in range(bs):
@@ -745,8 +804,8 @@ def simulate_bonus_ev(
                     m = len(ticket_set & draw_nums)
                     bm = draw_bonus > 0 and draw_bonus in ticket_set
 
-                    ld_w, pd_w = resolve_divisions(m, bm, pb_hit)
-                    ld_wo, pd_wo = resolve_divisions(m, False, pb_hit)
+                    ld_w, pd_w = resolve_divisions(m, bm, pb_hit, draw_date=draw_date)
+                    ld_wo, pd_wo = resolve_divisions(m, False, pb_hit, draw_date=draw_date)
 
                     # Use lotto division as primary (pd_w mirrors ld_w when PB hits)
                     if ld_w is not None:
@@ -803,24 +862,20 @@ def simulate_bonus_ev(
     for m in range(7):
         for bmi in (0, 1):
             for pbi in (0, 1):
-                ld_w, pd_w = resolve_divisions(m, bool(bmi), bool(pbi))
+                ld_w, pd_w = resolve_divisions(m, bool(bmi), bool(pbi), draw_date=draw_date)
                 pw = (lotto_prizes.get(ld_w, 0) if ld_w else 0) + (
                     pb_prizes.get(pd_w, 0) if pd_w else 0
                 )
                 prize_w[m][bmi][pbi] = pw
-                ld_wo, pd_wo = resolve_divisions(m, False, bool(pbi))
+                ld_wo, pd_wo = resolve_divisions(m, False, bool(pbi), draw_date=draw_date)
                 pwo = (lotto_prizes.get(ld_wo, 0) if ld_wo else 0) + (
                     pb_prizes.get(pd_wo, 0) if pd_wo else 0
                 )
                 prize_wo[m][bmi][pbi] = pwo
 
     # --- Generate random draws ---
-    rng = np.random.default_rng()
-    all_mains = np.empty((num_sims, 6), dtype=np.int32)
-    for i in range(num_sims):
-        all_mains[i] = rng.choice(40, size=6, replace=False) + 1
-    all_bonus = rng.integers(1, 41, size=num_sims, dtype=np.int32)
-    all_pb = rng.integers(1, 11, size=num_sims, dtype=np.int32)
+    rng = np.random.default_rng(seed)
+    all_mains, all_bonus, all_pb = _draw_batch(rng, num_sims, pb_max)
     pb_hit_global = (all_pb == wheel_pb).astype(np.int32)
 
     total_with = 0.0
@@ -856,7 +911,9 @@ def simulate_bonus_ev(
         "ev_without_bonus": round(ev_without, 4),
         "bonus_premium_percent": round(premium_pct, 2),
         "upgrade_count": upgrade_count,
-        "avg_prize_with": round(total_with / upgrade_count, 2) if upgrade_count else 0.0,
+        # C3 fix: per-sim denominator in BOTH modes (was / upgrade_count here,
+        # inconsistent with pool mode's / num_sims — audit C3/m7).
+        "avg_prize_with": round(total_with / num_sims, 2),
         "avg_prize_without": round(total_without / num_sims, 2),
     }
 
@@ -1043,6 +1100,7 @@ def simulate_strike_ev(
     strike_numbers: list[int],
     num_sims: int = 100_000,
     pool_amount: float | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """Simulate Lotto Strike expected value for a fixed set of 4 numbers.
 
@@ -1079,7 +1137,7 @@ def simulate_strike_ev(
 
     cost_per_line = 1.00
 
-    rng = np.random.default_rng()
+    rng = np.random.default_rng(seed)  # D (m13): honor caller seed
     total_prize = 0.0
     div_counts: dict[int, int] = {}
     match_dist: dict[int, int] = {0: 0, 1: 0, 2: 0, 3: 0, 4: 0}
@@ -1122,7 +1180,7 @@ def simulate_strike_ev(
 
 
 def _bootstrap_ci(
-    data: list[float], n_resamples: int = 1000, ci: float = 95.0
+    data: list[float], n_resamples: int = 1000, ci: float = 95.0, seed: int | None = None
 ) -> tuple[float, float]:
     """Compute bootstrap confidence interval for the mean of `data`.
 
@@ -1146,7 +1204,7 @@ def _bootstrap_ci(
     arr = np.array(data, dtype=float)
     n = len(arr)
     means = np.empty(n_resamples)
-    rng = np.random.default_rng()
+    rng = np.random.default_rng(seed)  # D (m13): honor caller seed
     for i in range(n_resamples):
         sample = rng.choice(arr, size=n, replace=True)
         means[i] = sample.mean()

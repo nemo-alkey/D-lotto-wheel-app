@@ -14,6 +14,7 @@ POWERBALL_MAX = POWERBALL_MAX_NEW  # era-aware: 10 pre-2026-09-16, 14 after
 
 import csv
 import itertools
+import logging
 import math
 import os
 import random
@@ -27,24 +28,31 @@ from sqlalchemy import text
 # Use the unified database layer (SQLAlchemy, supports SQLite + PostgreSQL)
 from database_engine import get_engine
 
-# ---------- Division payouts (NZ Lotto Powerball estimates) ----------
-DIVISIONS = [
-    ("Div 1 (6+PB)", 6, True, 1_000_000),
-    ("Div 2 (5+PB)", 5, True, 30_000),
-    ("Div 3 (5)", 5, False, 1_000),
-    ("Div 4 (4+PB)", 4, True, 100),
-    ("Div 5 (4)", 4, False, 60),
-    ("Div 6 (3+PB)", 3, True, 40),
-    ("Div 7 (3)", 3, False, 20),
-]
-"""Each entry: (label, exact_main_matches, pb_must_match, prize_estimate).
-A ticket qualifies for exactly one division -- the highest it satisfies.
-'pb_must_match=True' means the powerball must hit; 'False' means it must NOT hit."""
+# Verified Bluskov designs (C1 fix, audit 2026-12-15): the preset "double"
+# wheel is sourced from the exhaustively verified System #88 in this library.
+from bluskov_wheel_library import DOUBLE_4IF4_10
+
+# ---------- Division payouts ----------
+# C2b (audit 2026-12-15): the private DIVISIONS table was REMOVED. It
+# mis-modelled NZ Lotto (no "6 main without PB" tier, PB as a division
+# qualifier, no bonus/era handling). All scoring now uses the official
+# prize_calculator.resolve_divisions / get_prize_for_matches via
+# lotto_wheels.score_wheel (CLI, API /check, and alert.py alike).
 
 # ---------- 1. Database connection and data loading ----------
 from config.settings import DB_PATH
 
 WORKING_DB = DB_PATH
+
+logger = logging.getLogger(__name__)
+
+# D (m16): single source of truth for the Lotto+Powerball line price.
+try:
+    from settings import settings as _app_settings
+
+    _TICKET_COST = _app_settings.ticket_cost
+except ImportError:  # standalone use without the app config
+    _TICKET_COST = 1.50
 
 
 def init_working_db() -> None:
@@ -70,8 +78,17 @@ def load_draws(limit: int | None = None) -> list[tuple[list[int], int, int, str]
             try:
                 nums = [int(x.strip()) for x in nums_str.split(",")]
             except (ValueError, AttributeError):
+                # D (m8): never drop a corrupt row silently.
+                logger.warning(
+                    "load_draws: skipping corrupt numbers row for %s: %r", draw_date, nums_str
+                )
                 continue
             if len(nums) != 6:
+                logger.warning(
+                    "load_draws: skipping row for %s with %d numbers (expected 6)",
+                    draw_date,
+                    len(nums),
+                )
                 continue
             draws.append((nums, powerball, bonus or 0, draw_date))
         return draws
@@ -87,8 +104,10 @@ def positive_negative_split(
         freq.update(nums)
     max_freq = max(freq.values()) if freq else 0
     threshold = max_freq / 2
-    pos = [num for num, cnt in freq.items() if cnt > threshold]
-    neg = [num for num, cnt in freq.items() if cnt <= threshold]
+    # D (m14): unified with albert_analysis.classify_numbers — a count exactly
+    # at the threshold (half the max) is POSITIVE in both modules.
+    pos = [num for num, cnt in freq.items() if cnt >= threshold]
+    neg = [num for num, cnt in freq.items() if cnt < threshold]
     return pos, neg, freq
 
 
@@ -118,24 +137,48 @@ def block_analysis(
 
 
 def sum_range(draws: list[tuple[list[int], int, int, str]], last_n: int = 30) -> tuple[int, int]:
+    """Trimmed (min, max) ticket-sum range of the recent draws.
+
+    B1 (M9) fix: the trim uses len(recent), not last_n, and when there are
+    too few draws to trim (empty history or len <= 2*trim) the function
+    returns the FULL theoretical sum range — an explicit, documented default
+    — instead of crashing with ValueError on an empty slice.
+    """
+    from powerball_rules import LOTTO_NUMBERS_PER_DRAW, LOTTO_POOL_SIZE
+
+    k, n = LOTTO_NUMBERS_PER_DRAW, LOTTO_POOL_SIZE
+    full_range = (sum(range(1, k + 1)), sum(range(n - k + 1, n + 1)))  # (21, 225)
+
     recent = draws[-last_n:]
-    sums = [sum(nums) for nums, _, _, _ in recent]
-    sums.sort()
-    # remove lowest and highest 10% (trim extremes)
-    trim = max(1, int(last_n * 0.1))
+    if not recent:
+        return full_range
+    sums = sorted(sum(nums) for nums, _, _, _ in recent)
+    # remove lowest and highest 10% (trim extremes) — based on ACTUAL count
+    trim = max(1, int(len(recent) * 0.1))
+    if len(sums) <= 2 * trim:
+        return full_range
     trimmed = sums[trim:-trim]
     return min(trimmed), max(trimmed)
 
 
 def numerical_attraction(draws: list[tuple[list[int], int, int, str]], last_n: int = 30) -> float:
+    """Fraction of recent draws containing an adjacent (diff <= 2) pair.
+
+    B2 (M9): denominator is len(recent), not last_n (5/5 adjacent draws is
+    1.0, not 0.167); empty history returns 0.0; numbers are sorted so
+    adjacency does not depend on input order.
+    """
     recent = draws[-last_n:]
+    if not recent:
+        return 0.0
     count_with_adjacent = 0
     for nums, _, _, _ in recent:
-        for i in range(len(nums) - 1):
-            if nums[i + 1] - nums[i] <= 2:
+        s = sorted(nums)
+        for i in range(len(s) - 1):
+            if s[i + 1] - s[i] <= 2:
                 count_with_adjacent += 1
                 break
-    return count_with_adjacent / last_n
+    return count_with_adjacent / len(recent)
 
 
 # ---------- 3. Statistical methods ----------
@@ -149,16 +192,6 @@ def bayesian_posterior(
     total = sum(counts.values())
     posterior = {num: (counts.get(num, 0) + alpha) / (total + 40 * alpha) for num in range(1, 41)}
     return posterior
-
-
-def markov_probs(draws: list[tuple[list[int], int, str]]) -> dict[int, float]:
-    """Simplified Markov: probability of each number based on last draw's numbers."""
-    if len(draws) < 2:
-        return {i: 1 / 40 for i in range(1, 41)}
-    # count how many times each number appeared after each number in last_draw (very rough)
-    # Instead, use simple frequency of numbers that appeared within 1 step of last draw?
-    # For brevity, return uniform for now -- but can be expanded.
-    return {i: 1 / 40 for i in range(1, 41)}  # placeholder
 
 
 def bandit_recommendation(draws: list[tuple[list[int], int, int, str]]) -> list[int]:
@@ -207,30 +240,37 @@ def get_bonus_stats(
         params.append(end_date)
     where_clause = (" WHERE " + " AND ".join(conditions)) if conditions else ""
 
-    # Max draw_id in filtered range (for gap calculation)
-    max_id_row = conn.execute(f"SELECT MAX(draw_id) FROM draws{where_clause}", params).fetchone()
-    max_draw_id = max_id_row[0] if max_id_row and max_id_row[0] is not None else 0
+    # D (m4): gaps are CHRONOLOGICAL — rank draws by draw_date, never by the
+    # non-chronological draw_id import surrogate. gap = number of draws in
+    # the filtered range after the bonus number's most recent appearance.
+    ordered = conn.execute(
+        f"SELECT bonus FROM draws{where_clause} ORDER BY draw_date, draw_id", params
+    ).fetchall()
+    n_draws = len(ordered)
+    last_idx: dict[int, int] = {}
+    for i, (b,) in enumerate(ordered):
+        last_idx[b] = i
 
-    # Count, last date, last draw_id per bonus number
+    # Count and last date per bonus number
     query = f"""
-        SELECT bonus, COUNT(*) AS cnt, MAX(draw_date) AS last_date, MAX(draw_id) AS last_id
+        SELECT bonus, COUNT(*) AS cnt, MAX(draw_date) AS last_date
         FROM draws{where_clause}
         GROUP BY bonus
         ORDER BY bonus
     """
     rows = conn.execute(query, params).fetchall()
 
-    bonus_map = {row[0]: (row[1], row[2], row[3]) for row in rows}
-    counts = [bonus_map.get(n, (0, None, 0))[0] for n in range(1, 41)]
+    bonus_map = {row[0]: (row[1], row[2]) for row in rows}
+    counts = [bonus_map.get(n, (0, None))[0] for n in range(1, 41)]
     total = sum(counts)
     mean_val = total / 40.0 if total > 0 else 0.0
     std_val = math.sqrt(sum((c - mean_val) ** 2 for c in counts) / 40) if total > 0 else 0.0
 
     results = []
     for n in range(1, 41):
-        cnt, last_date, last_id = bonus_map.get(n, (0, None, 0))
+        cnt, last_date = bonus_map.get(n, (0, None))
         freq_pct = (cnt / total * 100) if total > 0 else 0.0
-        gap = (max_draw_id - last_id) if last_id and max_draw_id else None
+        gap = (n_draws - 1 - last_idx[n]) if n in last_idx else None
         z = abs(cnt - mean_val) / std_val if std_val > 0 else 0.0
         results.append(
             {
@@ -245,8 +285,16 @@ def get_bonus_stats(
     return results
 
 
-# ---------- 4. Bluskov wheels (hardcoded) ----------
-# As defined earlier
+# ---------- 4. Preset wheels (hardcoded) ----------
+# C1 fix (audit 2026-12-15): every preset's covering guarantee is registered
+# in WHEEL_GUARANTEES below and exhaustively verified by
+# tests/unit/test_lotto_wheels_guarantees.py. Do not advertise a guarantee
+# that is not registered and verified there.
+#
+# WHEEL_20_SET1 / WHEEL_20_SET2 ("single1" / "single2"): these 20-ticket
+# designs do NOT cover 4-if-4 (9 resp. 21 uncovered 4-subsets of the pool).
+# Their exhaustively verified guarantee is 4-if-5 (in fact >= 2 winning
+# tickets for every 5-subset). The claims were relabelled accordingly.
 WHEEL_20_SET1_NUMBERS = [9, 11, 12, 14, 17, 18, 28, 38, 39, 40]
 WHEEL_20_SET1: list[tuple[int, ...]] = [
     (9, 11, 12, 14, 38, 39),
@@ -296,39 +344,20 @@ WHEEL_20_SET2: list[tuple[int, ...]] = [
 ]
 
 WHEEL_88_NUMBERS = [9, 11, 12, 14, 17, 18, 28, 38, 39, 40]
+# C1 fix (audit 2026-12-15): the previous hardcoded WHEEL_88 was NOT Bluskov
+# System #88 (52 tickets differ from the verified design) and failed even a
+# single 4-if-4 guarantee. Source the verified System #88 from
+# bluskov_wheel_library and map its generic 1..10 indices onto
+# WHEEL_88_NUMBERS. Exhaustively verified: TWO 4-match tickets for every
+# 4-subset of the pool (tests/unit/test_lotto_wheels_guarantees.py).
 WHEEL_88: list[tuple[int, ...]] = [
-    (9, 11, 12, 14, 17, 18),
-    (9, 11, 12, 14, 38, 39),
-    (9, 11, 12, 17, 28, 40),
-    (9, 11, 14, 18, 28, 39),
-    (9, 11, 14, 17, 38, 40),
-    (9, 11, 17, 18, 38, 39),
-    (9, 11, 18, 28, 39, 40),
-    (9, 11, 28, 38, 39, 40),
-    (9, 12, 14, 17, 28, 38),
-    (9, 12, 14, 17, 39, 40),
-    (9, 12, 14, 18, 28, 39),
-    (9, 12, 17, 18, 28, 40),
-    (9, 12, 17, 38, 39, 40),
-    (9, 12, 18, 28, 38, 40),
-    (9, 14, 17, 18, 28, 40),
-    (9, 12, 14, 28, 38, 40),
-    (9, 12, 17, 18, 39, 40),
-    (9, 14, 17, 28, 39, 40),
-    (9, 14, 18, 38, 39, 40),
-    (9, 17, 18, 28, 38, 39),
-    (11, 12, 14, 17, 28, 39),
-    (11, 12, 14, 18, 38, 40),
-    (11, 12, 17, 28, 38, 39),
-    (11, 14, 17, 18, 38, 40),
-    (11, 14, 18, 28, 39, 40),
-    (11, 17, 18, 28, 38, 40),
-    (11, 17, 28, 38, 39, 40),
-    (12, 14, 17, 18, 28, 38),
-    (12, 14, 17, 18, 39, 40),
-    (12, 14, 28, 38, 39, 40),
+    tuple(sorted(WHEEL_88_NUMBERS[i - 1] for i in ticket)) for ticket in DOUBLE_4IF4_10
 ]
 
+# WHEEL_11 ("five-if-six"): historical key name, kept for backward
+# compatibility. The 22-ticket design does NOT guarantee 5-if-6 (42 uncovered
+# 6-subsets); its exhaustively verified guarantee is 4-if-6 (>= 5 winning
+# tickets for every 6-subset). All user-facing claims now say 4-if-6.
 WHEEL_11_NUMBERS = [1, 9, 11, 12, 14, 17, 18, 28, 38, 39, 40]
 WHEEL_11: list[tuple[int, ...]] = [
     (1, 9, 11, 14, 17, 28),
@@ -366,6 +395,50 @@ WHEELS: dict[str, tuple[list[tuple[int, ...]], int]] = {
     "jackpot7": (JACKPOT_7, 3),
 }
 
+#: Exhaustively verified covering guarantees for the preset wheels (C1 fix,
+#: audit 2026-12-15). Single source of truth for every user-facing claim
+#: (CLI, dashboard, backtest, wheel_validator).
+#: Entry: (trigger, win, min_tickets, description) — if `trigger` distinct
+#: pool numbers are drawn, at least `min_tickets` tickets match >= `win` of
+#: them. Verified by exhaustive enumeration of ALL C(pool, trigger) triggers
+#: in tests/unit/test_lotto_wheels_guarantees.py; any change to the ticket
+#: data or to these claims must keep that test green.
+WHEEL_GUARANTEES: dict[str, tuple[int, int, int, str]] = {
+    "single1": (
+        5,
+        4,
+        1,
+        "4-if-5: at least one 4-match ticket if 5 of your 10 numbers are drawn",
+    ),
+    "single2": (
+        5,
+        4,
+        1,
+        "4-if-5: at least one 4-match ticket if 5 of your 10 numbers are drawn",
+    ),
+    "double": (
+        4,
+        4,
+        2,
+        "TWO 4-if-4: at least two 4-match tickets if 4 of your 10 numbers are "
+        "drawn (verified Bluskov System #88)",
+    ),
+    "five-if-six": (
+        6,
+        4,
+        1,
+        "4-if-6: at least one 4-match ticket if all 6 drawn numbers are in your "
+        "11-number pool (key name 'five-if-six' is historical; it does NOT "
+        "guarantee 5-if-6)",
+    ),
+    "jackpot7": (
+        6,
+        6,
+        1,
+        "6-if-6: the jackpot ticket if all 6 drawn numbers are in your 7-number pool",
+    ),
+}
+
 
 def get_bonus_coverage(name: str) -> int:
     """Return bonus coverage (count of distinct main numbers) for a wheel.
@@ -383,25 +456,63 @@ def get_bonus_coverage(name: str) -> int:
     return len(all_nums)
 
 
+def verify_wheel_guarantee(name: str) -> dict[str, Any]:
+    """Exhaustively verify a preset wheel's claimed covering guarantee.
+
+    Enumerates every C(pool, trigger) trigger combination (deterministic, not
+    Monte Carlo) via WheelValidator.validate_guarantee_exhaustive. Used to
+    gate presentation of a wheel (show-wheel / export) so a wheel whose data
+    fails its registered claim is never presented as guaranteed.
+
+    Raises
+    ------
+    ValueError
+        If the wheel is unknown or its tickets do not satisfy the claim
+        registered in WHEEL_GUARANTEES.
+    """
+    from wheel_validator import WheelValidator
+
+    if name not in WHEELS:
+        raise ValueError(f"Unknown wheel: '{name}'")
+    result = WheelValidator(name).validate_guarantee_exhaustive()
+    if not result["passed"]:
+        raise ValueError(
+            f"wheel '{name}' fails its claimed guarantee: "
+            f"{result['failed_triggers']} of {result['triggers_checked']} triggers "
+            f"uncovered; examples: {result['uncovered_examples'][:3]}"
+        )
+    return result
+
+
 # ---------- 5. CLI and main ----------
 def show_wheel(name: str) -> None:
     if name not in WHEELS:
         print("Unknown wheel. Options:", list(WHEELS.keys()))
         return
     tickets, pb = WHEELS[name]
+    # C1 fix: refuse to present a wheel whose data fails its claimed guarantee.
+    try:
+        verify_wheel_guarantee(name)
+    except ValueError as exc:
+        print(f"Refusing to show wheel '{name}': {exc}")
+        return
     print(f"\n--- Wheel: {name}  (bonus coverage: {get_bonus_coverage(name)}) ---")
+    print(f"Guarantee: {WHEEL_GUARANTEES[name][3]}")
     print(f"Tickets: {len(tickets)}")
     print(f"Suggested Powerball: {pb}")
     print("Ticket combinations (main numbers):")
     for i, comb in enumerate(tickets, 1):
         print(f"{i:02d}: {', '.join(str(x) for x in sorted(comb))}")
-    print(f"\nCost for NZ Lotto Powerball: {len(tickets)} x $1.50 = ${len(tickets)*1.50:.2f}")
+    print(
+        f"\nCost for NZ Lotto Powerball: {len(tickets)} x ${_TICKET_COST:.2f} "
+        f"= ${len(tickets) * _TICKET_COST:.2f}"
+    )
 
 
 def generate_report(draws: list[tuple[list[int], int, int, str]]) -> None:
     print("\n=== Statistical Report (last 30 draws) ===\n")
     pos, neg, freq = positive_negative_split(draws)
-    print(f"Positive numbers (freq > threshold): {sorted(pos)}")
+    print(f"Positive numbers (freq >= threshold): {sorted(pos)}")
     print(f"Negative numbers: {sorted(neg)}")
     ranges = block_analysis(draws)
     print("\nBlock analysis (positional ranges):")
@@ -419,7 +530,150 @@ def generate_report(draws: list[tuple[list[int], int, int, str]]) -> None:
     print("Thompson sampling top 6 numbers:", bandit_top)
 
 
-def check_wheel(name: str, draw_numbers: str, powerball: int) -> None:
+def _div_label(lotto_div: int | None, pb_hit: bool, upgraded: bool) -> str:
+    """Official division label shared by score_wheel and check_all_wheels."""
+    labels = {
+        1: "Div 1 (6)",
+        2: "Div 2 (5+bonus)",
+        3: "Div 3 (5)",
+        4: "Div 4 (4+bonus)",
+        5: "Div 5 (4)",
+        6: "Div 6 (3+bonus)",
+        7: "Div 7 (3)",
+    }
+    base = labels.get(lotto_div if lotto_div is not None else 0, f"Div {lotto_div}")
+    if pb_hit:
+        base += "+PB"
+    if upgraded:
+        base += "*"
+    return base
+
+
+def score_wheel(
+    name: str,
+    draw_nums: list[int] | tuple[int, ...],
+    draw_pb: int,
+    draw_bonus: int | None = None,
+    draw_date: str | None = None,
+    ticket_cost: float = _TICKET_COST,
+) -> dict[str, Any]:
+    """Score a preset wheel against a draw using the official division rules.
+
+    C2 fix (audit 2026-12-15): replaces the private DIVISIONS scoring path,
+    which had no "6 main without PB" tier and scored an exact 6-match with a
+    PB miss as $0. Uses prize_calculator.get_prize_for_matches (which resolves
+    divisions via resolve_divisions) — the same official, era-aware model as
+    check_all_wheels, so the two now agree.
+
+    Parameters
+    ----------
+    name : str
+        Wheel name key in the WHEELS dict.
+    draw_nums : list[int] or tuple[int, ...]
+        The 6 main draw numbers.
+    draw_pb : int
+        The draw's Powerball number.
+    draw_bonus : int, optional
+        The draw's bonus ball. When given, tickets containing it are scored
+        with bonus upgrades (Div 2/4/6, and post-2026-09-16 Div 8); when None,
+        no bonus upgrades are applied.
+    draw_date : str, optional
+        Draw date (YYYY-MM-DD) selecting the rule era for divisions/prizes.
+        None means the rules currently in force.
+    ticket_cost : float, optional
+        Cost per line for the net/ROI computation (default $1.50).
+
+    Returns
+    -------
+    dict
+        wheel, draw, powerball, wheel_powerball, bonus, pool_overlap,
+        ticket_count, cost, winning_tickets, divisions (list of
+        {division, winners, prize_per_ticket, total}), total_prize, net,
+        roi_pct, is_estimated, draw_date.
+
+    Raises
+    ------
+    ValueError
+        If the wheel name is unknown.
+    """
+    from prize_calculator import get_prize_for_matches
+
+    if name not in WHEELS:
+        raise ValueError(f"Unknown wheel: '{name}'")
+    tickets, wheel_pb = WHEELS[name]
+    draw_set = set(draw_nums)
+    pb_hit = wheel_pb == draw_pb
+    n_tickets = len(tickets)
+    cost = n_tickets * ticket_cost
+
+    pool: set[int] = set()
+    for t in tickets:
+        pool.update(t)
+
+    counts: dict[str, int] = {}
+    prize_per_label: dict[str, float] = {}
+    total_prize = 0.0
+    winning_tickets = 0
+    is_estimated = False
+    lookup: dict[tuple[int, bool], dict[str, Any]] = {}
+    for ticket in tickets:
+        matches = len(set(ticket) & draw_set)
+        ticket_bonus = draw_bonus is not None and draw_bonus in set(ticket)
+        key = (matches, ticket_bonus)
+        if key not in lookup:
+            lookup[key] = get_prize_for_matches(
+                matches, ticket_bonus, pb_hit, draw_date=draw_date
+            )
+        info = lookup[key]
+        lotto_div = info["main_division"]
+        pb_div = info["pb_division"]
+        if lotto_div is None and pb_div is None:
+            continue
+        winning_tickets += 1
+        if info["is_estimated"]:
+            is_estimated = True
+        if lotto_div is None:
+            # Powerball-only win (Division 8: 2 main + bonus + PB, post-change)
+            label = f"Div {pb_div} (2+bonus+PB)"
+        else:
+            upgraded = ticket_bonus and lotto_div in (2, 4, 6)
+            label = _div_label(lotto_div, pb_hit, upgraded)
+        counts[label] = counts.get(label, 0) + 1
+        prize_per_label[label] = info["total_prize"]
+        total_prize += info["total_prize"]
+
+    divisions = [
+        {
+            "division": label,
+            "winners": c,
+            "prize_per_ticket": prize_per_label[label],
+            "total": c * prize_per_label[label],
+        }
+        for label, c in sorted(counts.items())
+    ]
+    net = total_prize - cost
+    return {
+        "wheel": name,
+        "draw": sorted(draw_nums),
+        "powerball": draw_pb,
+        "wheel_powerball": wheel_pb,
+        "bonus": draw_bonus,
+        "pool_overlap": len(draw_set & pool),
+        "ticket_count": n_tickets,
+        "cost": round(cost, 2),
+        "winning_tickets": winning_tickets,
+        "divisions": divisions,
+        "total_prize": round(total_prize, 2),
+        "net": round(net, 2),
+        "roi_pct": round((net / cost * 100) if cost else 0.0, 2),
+        "is_estimated": is_estimated,
+        "draw_date": draw_date,
+    }
+
+
+def check_wheel(
+    name: str, draw_numbers: str, powerball: int, bonus: int | None = None
+) -> None:
     """Check how a wheel performs against a specific draw.
 
     Parameters
@@ -430,6 +684,9 @@ def check_wheel(name: str, draw_numbers: str, powerball: int) -> None:
         Comma-separated list of 6 main numbers (1-40).
     powerball : int
         Powerball number (era-dependent; maximum POWERBALL_MAX).
+    bonus : int, optional
+        Bonus ball number (1-40, not one of the main numbers). When given,
+        bonus-upgrade divisions are scored; otherwise no bonus upgrades apply.
 
     Raises
     ------
@@ -464,6 +721,14 @@ def check_wheel(name: str, draw_numbers: str, powerball: int) -> None:
         print(f"Error: powerball must be an integer between 1 and {POWERBALL_MAX}.")
         sys.exit(1)
 
+    if bonus is not None:
+        if not isinstance(bonus, int) or bonus < 1 or bonus > 40:
+            print("Error: bonus must be an integer between 1 and 40.")
+            sys.exit(1)
+        if bonus in nums:
+            print("Error: bonus ball cannot be one of the main draw numbers.")
+            sys.exit(1)
+
     # Try to find this draw in the database to get real prize payouts
     draw_date = None
     draws = load_draws()
@@ -473,83 +738,41 @@ def check_wheel(name: str, draw_numbers: str, powerball: int) -> None:
             draw_date = ddate
             break
 
-    # Fetch real prize amounts
-    from prize_calculator import get_prize_for_matches
-
-    try:
-        # Get real prize lookup: (main_matches, pb_hit) -> total_prize
-        real_prizes: dict[tuple[int, bool], float] = {}
-        is_real = True
-        for m in [6, 5, 4, 3]:
-            for pb_hit in [True, False]:
-                info = get_prize_for_matches(m, False, pb_hit, draw_date=draw_date)
-                real_prizes[(m, pb_hit)] = info["total_prize"]
-                if info["is_estimated"]:
-                    is_real = False
-    except Exception:
-        real_prizes = {}
-        is_real = False
-
-    tickets, wheel_pb = WHEELS[name]
-    draw_set = set(nums)
-    n_tickets = len(tickets)
-    cost = n_tickets * 1.50
-
-    # Score each ticket: find its highest qualifying division.
-    # A ticket qualifies if exact main matches match AND the PB condition agrees.
-    # Divisions are ordered highest-first, so the first match wins.
-    counts = {d[0]: 0 for d in DIVISIONS}
-    for ticket in tickets:
-        matches = len(set(ticket) & draw_set)
-        pb_hit = wheel_pb == powerball
-        for label, main_needed, pb_must_match, _ in DIVISIONS:
-            if matches == main_needed and pb_hit == pb_must_match:
-                counts[label] += 1
-                break
-
-    winners = []
-    total_prize = 0.0
-    for label, main_needed, pb_must_match, static_prize in DIVISIONS:
-        c = counts[label]
-        # Use real prize if available, otherwise static estimate
-        prize = real_prizes.get((main_needed, pb_must_match), static_prize)
-        winnings = c * prize
-        winners.append((label, c, prize, winnings))
-        total_prize += winnings
-
-    net = total_prize - cost
-    roi = (net / cost * 100) if cost else 0.0
-
-    # Check for wheel pool overlap
-    pool_nums: list[int] = []
-    for t in tickets:
-        pool_nums.extend(t)
-    pool_set = set(pool_nums)
+    # C2 fix: official, era-aware scoring (6 main = Div 1 even without PB).
+    result = score_wheel(name, nums, powerball, draw_bonus=bonus, draw_date=draw_date)
 
     # Output
     print(f"\n  Wheel:        {name}")
-    print(f"  Tickets:      {n_tickets}")
-    print(f"  Cost:         ${cost:.2f}")
-    print(f"  Wheel pool:   {', '.join(str(n) for n in sorted(pool_set))}")
-    print(f"  Wheel PB:     {wheel_pb}")
+    print(f"  Tickets:      {result['ticket_count']}")
+    print(f"  Cost:         ${result['cost']:.2f}")
+    pool_nums = sorted({n for t in WHEELS[name][0] for n in t})
+    print(f"  Wheel pool:   {', '.join(str(n) for n in pool_nums)}")
+    print(f"  Wheel PB:     {result['wheel_powerball']}")
     print(f"  Draw:         {', '.join(f'{n:02d}' for n in nums)}  PB {powerball}")
-    print(f"  Pool overlap: {len(draw_set & pool_set)} / {len(nums)}")
-    prize_source = "live" if is_real and draw_date else "estimated"
+    if bonus is not None:
+        print(f"  Bonus:        {bonus}")
+    print(f"  Pool overlap: {result['pool_overlap']} / {len(nums)}")
+    is_estimated = result["is_estimated"]
+    prize_source = "live" if not is_estimated and draw_date else "estimated"
     print(f"  Prizes:       {prize_source}{' (from ' + draw_date + ')' if draw_date else ''}")
     print()
     print(f"  {'Division':<20s}  {'Winners':>8s}  {'Prize':>10s}  {'Total':>12s}")
     print(f"  {'-'*52}")
-    for label, count, prize, winnings in winners:
-        if count > 0:
-            suffix = " (live)" if is_real else " (est)"
-            print(f"  {label:<20s}  {count:>8d}  ${prize:>8,.0f}{suffix}  ${winnings:>10,.0f}")
+    suffix = " (est)" if is_estimated else " (live)"
+    for d in result["divisions"]:
+        print(
+            f"  {d['division']:<20s}  {d['winners']:>8d}  "
+            f"${d['prize_per_ticket']:>8,.0f}{suffix}  ${d['total']:>10,.0f}"
+        )
     print()
-    print(f"  Total prize:  ${total_prize:>10,.2f}")
+    print(f"  Winning tickets: {result['winning_tickets']}")
+    print(f"  Total prize:  ${result['total_prize']:>10,.2f}")
+    net = result["net"]
     if net >= 0:
         print(f"  Net profit:   ${net:>10,.2f}")
     else:
         print(f"  Net loss:     ${net:>10,.2f}")
-    print(f"  ROI:          {roi:>+10.2f}%")
+    print(f"  ROI:          {result['roi_pct']:>+10.2f}%")
 
 
 def check_all_wheels(
@@ -557,7 +780,7 @@ def check_all_wheels(
     draw_pb: int,
     draw_bonus: int,
     draw_date: str,
-    bonus_matched: bool = False,
+    bonus_matched: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Check all 5 preset wheels against the given draw.
 
@@ -571,9 +794,12 @@ def check_all_wheels(
         Bonus ball number (1-40).
     draw_date : str
         Draw date string (YYYY-MM-DD) for live prize lookups.
-    bonus_matched : bool
-        If True, the draw's bonus ball is treated as matched for all tickets,
-        triggering Div 2/4/6 upgrades (marked with * in division labels).
+    bonus_matched : bool or None
+        D (m6): None (the default) scores REAL per-ticket bonus matches —
+        a ticket containing the draw's bonus ball gets its Div 2/4/6 upgrade
+        (marked with *). True is the same explicit opt-in; False disables
+        bonus upgrades entirely. The old default False silently disabled
+        upgrades for callers (e.g. live_draw_monitor) that never passed it.
 
     Returns
     -------
@@ -581,24 +807,7 @@ def check_all_wheels(
         Each dict: Wheel, Tickets, Pool, Pool Overlap, Wheel PB,
         Winning Tickets, Total Prize, Division Breakdown.
     """
-    from prize_calculator import get_prize_for_matches, resolve_divisions
-
-    def _div_label(lotto_div: int | None, pb_hit: bool, upgraded: bool) -> str:
-        labels = {
-            1: "Div 1 (6)",
-            2: "Div 2 (5+bonus)",
-            3: "Div 3 (5)",
-            4: "Div 4 (4+bonus)",
-            5: "Div 5 (4)",
-            6: "Div 6 (3+bonus)",
-            7: "Div 7 (3)",
-        }
-        base = labels.get(lotto_div if lotto_div is not None else 0, f"Div {lotto_div}")
-        if pb_hit:
-            base += "+PB"
-        if upgraded:
-            base += "*"
-        return base
+    from prize_calculator import FALLBACK_LOTTO, get_prize_for_matches, resolve_divisions
 
     draw_set = set(draw_nums)
     results = []
@@ -616,7 +825,8 @@ def check_all_wheels(
 
         for ticket in tickets:
             matches = len(set(ticket) & draw_set)
-            ticket_bonus = (draw_bonus in set(ticket)) if bonus_matched else False
+            effective_bonus = True if bonus_matched is None else bonus_matched
+            ticket_bonus = (draw_bonus in set(ticket)) if effective_bonus else False
 
             lotto_div, _ = resolve_divisions(matches, ticket_bonus, pb_hit)
 
@@ -626,16 +836,7 @@ def check_all_wheels(
                     info = get_prize_for_matches(matches, ticket_bonus, pb_hit, draw_date=draw_date)
                     prize = info["total_prize"]
                 except Exception:
-                    fb = {
-                        1: 1_000_000,
-                        2: 30_000,
-                        3: 1_000,
-                        4: 100,
-                        5: 60,
-                        6: 40,
-                        7: 20,
-                    }
-                    prize = fb.get(lotto_div, 0)
+                    prize = FALLBACK_LOTTO.get(lotto_div, 0)
                 total_prize += prize
 
                 upgraded = ticket_bonus and lotto_div in (2, 4, 6)
@@ -693,6 +894,13 @@ def export_wheel(name: str, output_path: str, fmt: str = "standard") -> None:
         print(f"Unknown format: '{fmt}' (use 'standard' or 'mylotto')")
         sys.exit(1)
 
+    # C1 fix: refuse to export a wheel whose data fails its claimed guarantee.
+    try:
+        verify_wheel_guarantee(name)
+    except ValueError as exc:
+        print(f"Refusing to export wheel '{name}': {exc}")
+        sys.exit(1)
+
     tickets, pb = WHEELS[name]
 
     if os.path.exists(output_path):
@@ -725,6 +933,15 @@ def export_wheel(name: str, output_path: str, fmt: str = "standard") -> None:
 # ---------- 6. Predict Command ----------
 
 
+def _fmt_pb(pb: int | None) -> str:
+    """Render a predicted Powerball for display.
+
+    Batch C (B2 carry-forward): Prediction.powerball may be None when there
+    is no era-valid PB history — render "—", never 0 or the string "None".
+    """
+    return "—" if pb is None else str(pb)
+
+
 def predict_cmd(
     draws: list[tuple[list[int], int, int, str]], weights: list[float] | None = None
 ) -> None:
@@ -755,7 +972,7 @@ def predict_cmd(
         result = method(draws)
         top3 = result["numbers"][:3]
         print(
-            f"  {name:<18s}  {', '.join(f'{n:02d}' for n in top3):>10s}  |  PB {result['powerball']}"
+            f"  {name:<18s}  {', '.join(f'{n:02d}' for n in top3):>10s}  |  PB {_fmt_pb(result['powerball'])}"
         )
 
     ensemble_result = ensemble(draws, weights)
@@ -777,7 +994,7 @@ def predict_cmd(
 
     print()
     print("  === Ensemble Prediction ===")
-    print(f"  Numbers:    {', '.join(f'{n:02d}' for n in nums)}  |  PB {pb}")
+    print(f"  Numbers:    {', '.join(f'{n:02d}' for n in nums)}  |  PB {_fmt_pb(pb)}")
     print(f"  Sum:        {s}  (range {low_sum}–{high_sum})")
     print(f"  Pos/Neg:    {n_pos:>2d}+ / {n_neg:>2d}-")
     print(f"  Odd/Even:   {odd}o / {even}e")
@@ -799,8 +1016,9 @@ def lucky_dip(draws: list[tuple[list[int], int, int, str]]) -> None:
       - 3o+3e, 4o+2e, or 2o+4e
       - Powerball from top 3 most frequent in last 30 draws
 
-    If no ticket satisfies all constraints after 1000 attempts, constraints
-    are gradually relaxed stage by stage.
+    If no ticket satisfies all constraints after 5000 attempts, constraints
+    are gradually relaxed stage by stage (stages at attempt 1000/2000/3000/
+    4000: pos/neg, sum range, odd/even, then adjacency).
     """
     if len(draws) == 0:
         nums = sorted(random.sample(range(1, 41), 6))
@@ -817,8 +1035,9 @@ def lucky_dip(draws: list[tuple[list[int], int, int, str]]) -> None:
 
     low_sum, high_sum = sum_range(draws)
 
-    # Powerball top 3
-    pb_counts = Counter(pb for _, pb, _, _ in recent)
+    # Powerball top 3 — B2 (M9): only era-valid PB values (pre-launch pb=0
+    # rows must never produce a "PB 0" ticket).
+    pb_counts = Counter(pb for _, pb, _, _ in recent if isinstance(pb, int) and 1 <= pb <= POWERBALL_MAX)
     top3_pbs = [pb for pb, _ in pb_counts.most_common(3)]
     if not top3_pbs:
         top3_pbs = list(range(1, POWERBALL_MAX + 1))
@@ -843,7 +1062,9 @@ def lucky_dip(draws: list[tuple[list[int], int, int, str]]) -> None:
 
         # -- Main numbers --
         if not relax_pn:
-            n_pos = random.randint(4, min(6, len(pos_pool)))
+            # B2 (M9): clamp the lower bound — a concentrated history can
+            # leave fewer than 4 positive numbers (randrange(4, 2) crashed).
+            n_pos = random.randint(min(4, len(pos_pool)), min(6, len(pos_pool)))
             n_neg = 6 - n_pos
             if n_pos > len(pos_pool) or n_neg > len(neg_pool):
                 continue
@@ -932,7 +1153,7 @@ def main() -> None:
         print("  show-wheel <name>                Show a wheel's tickets")
         print("  export <name> <output.csv>       Export a wheel to CSV")
         print("    --format mylotto               No header, numbers comma-sep, PB 7th col")
-        print('  check <name> "<nums>" <pb>       Check a wheel against a draw')
+        print('  check <name> "<nums>" <pb> [bonus]  Check a wheel against a draw')
         print("  lucky-dip                        Generate a random ticket with constraints")
         print("  predict [--weights w1..w6]       Ensemble prediction (6 methods + weighted vote)")
         print("  print-pdf <name> [output.pdf]    Generate A4 PDF playslip for a wheel")
@@ -941,7 +1162,9 @@ def main() -> None:
     if cmd == "report":
         generate_report(draws)
     elif cmd == "list-wheels":
-        print("Wheels:", list(WHEELS.keys()))
+        print("Wheels (guarantees exhaustively verified):")
+        for name in WHEELS:
+            print(f"  {name:<12s} {WHEEL_GUARANTEES[name][3]}")
     elif cmd == "show-wheel" and len(sys.argv) >= 3:
         show_wheel(sys.argv[2])
     elif cmd == "export" and len(sys.argv) >= 4:
@@ -960,7 +1183,8 @@ def main() -> None:
                 "Usage: python lotto_wheels.py export <wheel_name> <output.csv> [--format mylotto]"
             )
     elif cmd == "check" and len(sys.argv) >= 5:
-        check_wheel(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+        bonus_arg = int(sys.argv[5]) if len(sys.argv) >= 6 else None
+        check_wheel(sys.argv[2], sys.argv[3], int(sys.argv[4]), bonus_arg)
     elif cmd == "lucky-dip":
         lucky_dip(draws)
     elif cmd == "predict":

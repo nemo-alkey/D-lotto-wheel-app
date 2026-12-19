@@ -32,7 +32,9 @@ def db_connection() -> Iterator[sqlite3.Connection]:
             draw_date   TEXT NOT NULL UNIQUE,
             numbers     TEXT NOT NULL,
             bonus       INTEGER CHECK (bonus BETWEEN 1 AND 40),
-            powerball   INTEGER CHECK (powerball BETWEEN 1 AND 14),
+            -- D (m15): allow pre-launch pb=0 (legitimate before 2001-02-17)
+            -- so era edge cases are testable with this fixture.
+            powerball   INTEGER CHECK (powerball BETWEEN 0 AND 14),
             rule_era    TEXT
         )
     """)

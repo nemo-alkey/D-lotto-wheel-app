@@ -13,7 +13,7 @@ The ensemble() function combines all methods with configurable weights.
 
 from __future__ import annotations
 
-from powerball_rules import POWERBALL_MAX_NEW
+from powerball_rules import POWERBALL_LAUNCH_DATE, POWERBALL_MAX_NEW, parse_draw_date
 
 POWERBALL_MAX = POWERBALL_MAX_NEW  # era-aware: 10 pre-2026-09-16, 14 after
 
@@ -35,7 +35,19 @@ Draw: TypeAlias = tuple[list[int], int, int, str]
 
 class Prediction(TypedDict):
     numbers: list[int]
-    powerball: int
+    powerball: int | None  # None = typed "no prediction" (empty/invalid history)
+
+
+# B2 (M8): empty history returns a typed empty result, never a crash.
+# Fresh dict per call so callers can never mutate a shared sentinel.
+def _empty_prediction() -> Prediction:
+    return {"numbers": [], "powerball": None}
+
+
+def _valid_pb(pb: Any) -> bool:
+    """True for era-valid Powerball observations (pb=0 pre-launch rows and
+    corrupt values are excluded from ALL PB statistics — B2/M8)."""
+    return isinstance(pb, int) and not isinstance(pb, bool) and 1 <= pb <= POWERBALL_MAX
 
 
 # ---------------------------------------------------------------------------
@@ -45,15 +57,23 @@ class Prediction(TypedDict):
 
 def frequency(draws: list[Draw]) -> Prediction:
     """Global frequency: pick the 6 most common main numbers and the most
-    common Powerball across *all* historical draws."""
+    common Powerball across *all* historical draws.
+
+    Empty history -> typed empty result (B2/M8). PB counting ignores invalid
+    pb values (pre-launch pb=0 rows); powerball is None when no valid PB
+    observation exists.
+    """
+    if not draws:
+        return _empty_prediction()
     main_counts: Counter[int] = Counter()
     pb_counts: Counter[int] = Counter()
     for nums, pb, _, _ in draws:
         main_counts.update(nums)
-        pb_counts[pb] += 1
+        if _valid_pb(pb):
+            pb_counts[pb] += 1
 
     top_nums = [n for n, _ in main_counts.most_common(6)]
-    top_pb = pb_counts.most_common(1)[0][0]
+    top_pb = pb_counts.most_common(1)[0][0] if pb_counts else None
 
     return {"numbers": sorted(top_nums), "powerball": top_pb}
 
@@ -69,11 +89,14 @@ def bayesian(draws: list[Draw], alpha: float = 1.0) -> Prediction:
     Posterior = (count_i + alpha) / (total + N * alpha)
     Picks the 6 main numbers and 1 PB with the highest posterior.
     """
+    if not draws:
+        return _empty_prediction()
     main_counts: Counter[int] = Counter()
     pb_counts: Counter[int] = Counter()
     for nums, pb, _, _ in draws:
         main_counts.update(nums)
-        pb_counts[pb] += 1
+        if _valid_pb(pb):
+            pb_counts[pb] += 1
 
     total_main = sum(main_counts.values())
     total_pb = sum(pb_counts.values())
@@ -101,7 +124,12 @@ def markov(draws: list[Draw]) -> Prediction:
     """Build a 40×40 transition matrix from consecutive draw pairs.
     Given the last draw's numbers, pick the 6 numbers with the highest
     cumulative transition probability from those numbers.
-    Powerball: similar 10×10 transition matrix.
+    Powerball: similar transition matrix over the current era's PB range.
+
+    B2 (M8): pre-launch draws legitimately have pb=0 — they are excluded
+    from PB transition modeling by era (POWERBALL_LAUNCH_DATE) and range,
+    so pb_trans is never indexed with -1. With fewer than 2 era-valid PB
+    observations, powerball is None (typed "no PB information").
     """
     if len(draws) < 2:
         return frequency(draws)
@@ -133,22 +161,33 @@ def markov(draws: list[Draw]) -> Prediction:
     ranked = sorted(range(1, 41), key=lambda n: scores[n - 1], reverse=True)
     top_nums = sorted(ranked[:6])
 
-    # Powerball Markov
-    pb_trans = [[0.0] * POWERBALL_MAX for _ in range(POWERBALL_MAX)]
-    for i in range(1, len(draws)):
-        prev_pb = draws[i - 1][1]
-        curr_pb = draws[i][1]
-        pb_trans[prev_pb - 1][curr_pb - 1] += 1.0
+    # Powerball Markov — era-valid observations only (never index -1).
+    pb_rows: list[int] = []
+    for _, pb, _, date in draws:
+        try:
+            d = parse_draw_date(date)
+        except (ValueError, TypeError):
+            continue
+        if d < POWERBALL_LAUNCH_DATE:
+            continue  # pre-Powerball era: pb=0 is legitimate, carries no PB info
+        if _valid_pb(pb):
+            pb_rows.append(pb)
 
-    for row in pb_trans:
-        s = sum(row)
-        if s > 0:
-            for j in range(POWERBALL_MAX):
-                row[j] /= s
+    top_pb: int | None = None
+    if len(pb_rows) >= 2:
+        pb_trans = [[0.0] * POWERBALL_MAX for _ in range(POWERBALL_MAX)]
+        for i in range(1, len(pb_rows)):
+            pb_trans[pb_rows[i - 1] - 1][pb_rows[i] - 1] += 1.0
 
-    last_pb = draws[-1][1]
-    pb_scores = pb_trans[last_pb - 1]
-    top_pb = max(range(1, POWERBALL_MAX + 1), key=lambda p: pb_scores[p - 1])
+        for row in pb_trans:
+            s = sum(row)
+            if s > 0:
+                for j in range(POWERBALL_MAX):
+                    row[j] /= s
+
+        last_pb = pb_rows[-1]
+        pb_scores = pb_trans[last_pb - 1]
+        top_pb = max(range(1, POWERBALL_MAX + 1), key=lambda p: pb_scores[p - 1])
 
     return {"numbers": top_nums, "powerball": top_pb}
 
@@ -164,6 +203,8 @@ def weighted_random(draws: list[Draw]) -> Prediction:
     Samples 6 numbers without replacement using weighted probabilities,
     then picks the most likely Powerball under the same weighting.
     """
+    if not draws:
+        return _empty_prediction()
     n = len(draws)
     split = max(1, n // 5)  # last 20%
 
@@ -174,7 +215,8 @@ def weighted_random(draws: list[Draw]) -> Prediction:
         weight = 2.0 if i >= n - split else 1.0
         for x in nums:
             main_counts[x] += weight  # type: ignore[assignment]  # Counter stores float weights
-        pb_counts[pb] += weight  # type: ignore[assignment]  # Counter stores float weights
+        if _valid_pb(pb):
+            pb_counts[pb] += weight  # type: ignore[assignment]  # Counter stores float weights
 
     # Weighted probabilities
     total_main = sum(main_counts.values()) or 1
@@ -184,7 +226,7 @@ def weighted_random(draws: list[Draw]) -> Prediction:
     pb_probs = [pb_counts.get(p, 0) / total_pb for p in range(1, POWERBALL_MAX + 1)]
 
     # Weighted random sample without replacement
-    rng = random.Random()
+    rng = random  # D (m13): global RNG so random.seed() propagates (reproducible)
     pool = list(range(1, 41))
     w = list(main_probs)
     candidates = []
@@ -217,6 +259,8 @@ def due_numbers(draws: list[Draw]) -> Prediction:
     Combine gap z-score and frequency z-score to find "due" numbers.
     Powerball version: same but across PB values.
     """
+    if not draws:
+        return _empty_prediction()
     n_draws = len(draws)
 
     # Last appearance index for each number
@@ -230,8 +274,9 @@ def due_numbers(draws: list[Draw]) -> Prediction:
         for n in nums:
             last_main[n] = idx
             main_count[n] += 1
-        last_pb[pb] = idx
-        pb_count[pb] += 1
+        if _valid_pb(pb):
+            last_pb[pb] = idx
+            pb_count[pb] += 1
 
     # Gap = draws since last appearance
     gaps_main = {n: n_draws - last_main[n] - 1 for n in range(1, 41)}
@@ -270,6 +315,8 @@ def pattern(draws: list[Draw]) -> Prediction:
     """Analyse the last 10 draws for odd/even and low(1-20)/high(21-40)
     patterns, then extrapolate a ticket that fits the most common pattern.
     """
+    if not draws:
+        return _empty_prediction()
     recent = draws[-10:] if len(draws) >= 10 else draws
 
     # Count odd/even per draw
@@ -280,7 +327,8 @@ def pattern(draws: list[Draw]) -> Prediction:
     for nums, pb, _, _ in recent:
         odd_counts.append(sum(1 for n in nums if n % 2 == 1))
         low_counts.append(sum(1 for n in nums if n <= 20))
-        pb_occurrences[pb] += 1
+        if _valid_pb(pb):
+            pb_occurrences[pb] += 1
 
     # Most common odd/even and low/high pattern
     target_odd = Counter(odd_counts).most_common(1)[0][0]
@@ -305,11 +353,11 @@ def pattern(draws: list[Draw]) -> Prediction:
         if prefer_recent:
             recent_in_pool = [n for n in pool if n in recent_set]
             others = [n for n in pool if n not in recent_set]
-            rng = random.Random()
+            rng = random  # D (m13): global RNG so random.seed() propagates (reproducible)
             if len(recent_in_pool) >= count:
                 return rng.sample(recent_in_pool, count)
             return recent_in_pool + rng.sample(others, count - len(recent_in_pool))
-        rng = random.Random()
+        rng = random  # D (m13): global RNG so random.seed() propagates (reproducible)
         return rng.sample(pool, count)
 
     # Build ticket matching the pattern
@@ -354,14 +402,14 @@ def pattern(draws: list[Draw]) -> Prediction:
             continue
 
     if candidates:
-        rng = random.Random()
+        rng = random  # D (m13): global RNG so random.seed() propagates (reproducible)
         chosen = rng.choice(candidates)
     else:
         # Fallback: just pick any numbers matching odd/even and low/high
         chosen = pick_from_pool(odd_nums, target_odd) + pick_from_pool(even_nums, target_even)
 
     # PB: most common in recent draws
-    top_pb = pb_occurrences.most_common(1)[0][0]
+    top_pb = pb_occurrences.most_common(1)[0][0] if pb_occurrences else None
 
     return {"numbers": sorted(chosen), "powerball": top_pb}
 
@@ -382,6 +430,8 @@ def ensemble(
     5 pts for #2, …, 1 pt for #6) multiplied by the method's weight.
     Powerball is simple majority vote (each method's top PB gets its weight).
     """
+    if not draws:
+        return _empty_prediction()
     methods: list[Callable[[list[Draw]], Prediction]] = [
         frequency,
         bayesian,
@@ -405,11 +455,19 @@ def ensemble(
         result = method(draws)
 
         # Top 6 main numbers: 6 pts for #1 down to 1 pt for #6
-        for rank, n in enumerate(result["numbers"]):
-            main_scores[n] += w * (6 - rank)
+        # B2 (M8): tolerate empty/missing/invalid contributions — a method
+        # with no prediction simply abstains instead of crashing the vote.
+        for rank, n in enumerate(result.get("numbers") or []):
+            if n in main_scores:
+                main_scores[n] += w * (6 - rank)
 
         # Powerball: weight goes entirely to the predicted PB
-        pb_scores[result["powerball"]] += w
+        pb = result.get("powerball")
+        if pb is not None and pb in pb_scores:
+            pb_scores[pb] += w
+
+    if not any(main_scores.values()) and not any(pb_scores.values()):
+        return _empty_prediction()
 
     top_nums = sorted(main_scores, key=lambda n: main_scores[n], reverse=True)[:6]
     top_pb = max(pb_scores, key=lambda p: pb_scores[p])

@@ -21,7 +21,7 @@ A **wheeling system** (also called an *abbreviated wheel* or, in mathematics, a
 **covering design**) is a carefully chosen subset of those combinations that keeps a
 smaller, useful promise at a fraction of the cost. The built-in `single1` wheel, for
 example, plays only **20 of the 210** combinations — **$30 instead of $315** — and still
-guarantees that if any 4 of your 10 numbers are drawn, at least one of your tickets
+guarantees that if any 5 of your 10 numbers are drawn, at least one of your tickets
 matches 4 or more.
 
 What you give up is the top-end certainty: an abbreviated wheel no longer guarantees the
@@ -42,23 +42,30 @@ about how likely the trigger itself is. The drawn numbers are still random.
 
 ## The built-in wheels
 
-The app ships five wheels from Iliya Bluskov's book *Combinatorial Lottery Systems
-(Wheels) with Guaranteed Wins*, hardcoded in `lotto_wheels.py`:
+The app ships five preset wheels, hardcoded in `lotto_wheels.py` (`double` is the
+verified Bluskov System #88; see [Credits](#credits) for provenance):
 
 | Wheel | Pool | Tickets | Cost @ $1.50 | Guarantee (as validated by the app) |
 |---|---|---|---|---|
-| `single1` | 10 numbers | 20 | $30.00 | 4 if 4 — at least **one** 4-win if 4 of your pool are drawn |
-| `single2` | 10 numbers (different set) | 20 | $30.00 | 4 if 4 — same guarantee, second number set |
-| `double` | 10 numbers | 30 | $45.00 | 4 if 4 (**double**) — at least **two** 4-wins if 4 are drawn (Bluskov System #88) |
-| `five-if-six` | 11 numbers | 22 | $33.00 | 5 if 6 — a 5-win if **all 6** drawn numbers are in your pool |
+| `single1` | 10 numbers | 20 | $30.00 | 4 if 5 — at least **one** 4-win if 5 of your pool are drawn |
+| `single2` | 10 numbers (different set) | 20 | $30.00 | 4 if 5 — same guarantee, second number set |
+| `double` | 10 numbers | 30 | $45.00 | 4 if 4 (**double**) — at least **two** 4-wins if 4 are drawn (verified Bluskov System #88) |
+| `five-if-six` | 11 numbers | 22 | $33.00 | 4 if 6 — at least **one** 4-win if **all 6** drawn numbers are in your pool |
 | `jackpot7` | 7 numbers | 7 | $10.50 | 6 if 6 — the **jackpot** if all 6 drawn numbers are in your pool |
 
 Notes:
 
+- **Audit correction (2026-12-15, finding C1):** earlier versions of this page advertised
+  `single1`/`single2` as "4 if 4" and `five-if-six` as "5 if 6". Exhaustive enumeration of
+  every trigger combination showed those claims were false: the single wheels are 4-if-5
+  designs and `five-if-six` is a 4-if-6 design. The claims above are the verified ones, and
+  the `double` wheel's tickets were replaced with the genuine, verified Bluskov System #88
+  from `bluskov_wheel_library.py`. The key name `five-if-six` is kept for backward
+  compatibility but is historical — it does **not** guarantee 5-if-6.
 - `jackpot7` is actually a full wheel: `C(7,6) = 7`, so all combinations of its 7 numbers
   are played. It's the only built-in wheel whose top prize is guaranteed under its trigger.
 - Each wheel also suggests a fixed Powerball number (3 for most, 6 for `single2`).
-- The trigger is the hard part. For "5 if 6" and "6 if 6", *every one* of the 6 drawn
+- The trigger is the hard part. For "4 if 6" and "6 if 6", *every one* of the 6 drawn
   numbers must be inside your small pool — a rare event. The guarantee is real; the
   trigger is unlikely.
 
@@ -76,21 +83,23 @@ python lotto_wheels.py check single1 "2,9,12,21,28,39" 3
 20 tickets. Suppose the draw is:
 
 ```
-Drawn: 2  9  12  21  28  39   (Powerball 5)
+Drawn: 9  11  21  28  38  39   (Powerball 5)
 ```
 
-Four of the drawn numbers — 9, 12, 28, 39 — are in the pool, so the trigger is met.
-Ticket 10 of the wheel is:
+Five of the drawn numbers — 9, 11, 28, 38, 39 — are in the pool, so the 4-if-5 trigger
+is met. Ticket 1 of the wheel is:
 
 ```
-Ticket 10:  9  12  28  38  39  40
+Ticket 1:  9  11  12  14  38  39
 ```
 
-It matches **9, 12, 28, 39** — 4 matches, a Division 5 hit (the app's payout table
+It matches **9, 11, 38, 39** — 4 matches, a Division 5 hit (the app's payout table
 estimates ≈ $60). The guarantee says this outcome (or better, on some ticket) happens for
-*every* possible draw that contains any 4 pool numbers — not just this one. If only 3 of
+*every* possible draw that contains any 5 pool numbers — not just this one. If only 4 of
 your pool numbers are drawn, the guarantee simply doesn't apply; you may still win smaller
-prizes, but nothing is promised.
+prizes, but nothing is promised. (In fact this design always produces at least *two*
+4-match tickets when 5 pool numbers are drawn — the registered claim conservatively
+promises one.)
 
 ## Custom wheels and pair coverage
 
@@ -131,10 +140,17 @@ small prizes, but it is *not* part of the formal guarantee.
 
 ## How the app verifies the guarantees
 
-You don't have to take the guarantee on faith. `wheel_validator.py` re-checks each
-built-in wheel by **Monte Carlo simulation**: it draws thousands of random triggers from
-the pool (e.g. 10,000 random sets of 4 numbers for a 4-if-4 wheel), scores every ticket
-against each draw, and confirms the promise always held. It reports:
+You don't have to take the guarantee on faith. Every claim in `WHEEL_GUARANTEES`
+(`lotto_wheels.py`) is checked by **exhaustive enumeration** in
+`tests/unit/test_lotto_wheels_guarantees.py`: every one of the `C(pool, trigger)` trigger
+combinations is scored against every ticket, and the test fails if even one trigger is
+uncovered. `show-wheel` and `export` additionally refuse to present a wheel whose data
+fails its registered claim (`verify_wheel_guarantee`).
+
+`wheel_validator.py` also offers a **Monte Carlo simulation** mode: it draws thousands of
+random triggers from the pool (e.g. 10,000 random sets of 5 numbers for a 4-if-5 wheel),
+scores every ticket against each draw, and confirms the promise always held. Its
+`validate_guarantee_exhaustive()` method runs the deterministic full enumeration. It reports:
 
 - `claimed_guarantee` / `passed` — the claim and whether it survived every simulation;
 - `coverage_ratio` — fraction of simulated triggers where the guarantee held (should be 1.0);
@@ -170,9 +186,11 @@ contact the NZ Gambling Helpline (0800 654 655) or your local support service.
 
 ## Credits
 
-The built-in wheels are published combinatorial designs by **Iliya Bluskov**, from
-*Combinatorial Lottery Systems (Wheels) with Guaranteed Wins*. Additional designs
-(System #88 and others) live in `bluskov_wheel_library.py`.
+The `double` wheel is the verified **Bluskov System #88**, sourced from
+`bluskov_wheel_library.py` (Iliya Bluskov, *Combinatorial Lottery Systems (Wheels) with
+Guaranteed Wins*). The other presets are hardcoded designs whose covering guarantees are
+exhaustively verified by the test suite; their exact book provenance is unconfirmed, so
+they are advertised only with the guarantees the enumeration proves.
 
 ## See also
 

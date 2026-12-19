@@ -10,7 +10,7 @@
 ## - Uses ONE representative cluster per draw (mean cluster or mode cluster).
 ## - Builds proper cluster→cluster Markov transitions across draws.
 ## - Redundancy weighting applied AFTER Markov probabilities (safe).
-## - Fully normalized shape-(50,) output.
+## - Fully normalized era-aware output (40 mains + current PB pool: 54 now).
 
 import logging  # Logging system for warnings and info messages
 from collections.abc import Sequence  # Abstract sequence type for cluster mappings
@@ -57,7 +57,10 @@ def generate_markov_matrix(sequence: Sequence[int], num_states: int) -> npt.NDAr
     with np.errstate(divide="ignore", invalid="ignore"):
         # Ignore warnings caused by division by zero
 
-        mat = np.divide(mat, row_sums, where=row_sums != 0)
+        # B2 (M8): explicit out= — without it, `where` leaves zero-sum rows
+        # UNINITIALIZED (numpy UserWarning + nondeterministic garbage).
+        # Zero rows now stay deterministically zero.
+        mat = np.divide(mat, row_sums, out=np.zeros_like(mat), where=row_sums != 0)
         # Normalize each row so transitions become probabilities
 
     return mat

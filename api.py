@@ -80,7 +80,6 @@ _cfg = get_settings()
 INTERNAL_NOTIFY_TOKEN = _cfg.INTERNAL_NOTIFY_TOKEN
 
 from lotto_wheels import (
-    DIVISIONS,
     WHEELS,
     bandit_recommendation,
     bayesian_posterior,
@@ -89,6 +88,7 @@ from lotto_wheels import (
     load_draws,
     numerical_attraction,
     positive_negative_split,
+    score_wheel,
     sum_range,
 )
 
@@ -617,6 +617,16 @@ class CheckRequest(BaseModel):
     wheel: str = Field(description="Wheel name (e.g. double, single1, jackpot7)")
     draw: list[int] = Field(min_length=6, max_length=6, description="6 main draw numbers")
     powerball: int = Field(ge=1, le=14, description="Powerball (1-14 post-2026-09-16)")
+    bonus: int | None = Field(
+        default=None,
+        ge=1,
+        le=40,
+        description="Bonus ball (1-40, not a main number); enables bonus-upgrade divisions",
+    )
+    draw_date: str | None = Field(
+        default=None,
+        description="Draw date YYYY-MM-DD selecting the rule era (default: current rules)",
+    )
 
     _clean_wheel = field_validator("wheel")(_sanitize_string)
 
@@ -1323,16 +1333,26 @@ def get_wheel(wheel_name: str) -> dict[str, Any]:
 def check_wheel(req: CheckRequest) -> dict[str, Any]:
     """Check a wheel against a draw and return the win summary.
 
+    Scoring uses the official NZ Lotto Powerball division rules via
+    lotto_wheels.score_wheel (prize_calculator.resolve_divisions /
+    get_prize_for_matches): 6 main matches win Division 1 even without the
+    Powerball; a PB hit adds the Powerball division; optional ``bonus`` and
+    ``draw_date`` enable bonus upgrades and era-aware rules (C2b fix,
+    audit 2026-12-15 — the previous private DIVISIONS table scored an exact
+    6-match with a PB miss as $0).
+
     Args:
-        req: Wheel name, 6 main draw numbers, and the draw's powerball.
+        req: Wheel name, 6 main draw numbers, the draw's powerball, and
+            optionally the bonus ball and draw date (rule era).
 
     Returns:
         dict: Pool overlap, per-division win counts/prizes, total prize,
-        cost, net, and ROI percentage.
+        cost, net, ROI percentage, winning-ticket count, and prize source.
 
     Raises:
         HTTPException: 404 if the wheel name is unknown; 400 if the draw
-            numbers are duplicated or outside 1-40.
+            numbers are duplicated or outside 1-40, or the bonus ball is
+            one of the main numbers.
     """
     if req.wheel not in WHEELS:
         raise HTTPException(
@@ -1344,59 +1364,19 @@ def check_wheel(req: CheckRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Draw numbers must be unique.")
     if any(n < 1 or n > 40 for n in req.draw):
         raise HTTPException(status_code=400, detail="Main numbers must be between 1 and 40.")
+    if req.bonus is not None and req.bonus in req.draw:
+        raise HTTPException(
+            status_code=400, detail="Bonus ball cannot be one of the main draw numbers."
+        )
 
-    tickets, wheel_pb = WHEELS[req.wheel]
-    draw_set = set(req.draw)
-    n_tickets = len(tickets)
-    cost = n_tickets * _ticket_cost
-
-    # Score each ticket — highest qualifying division wins
-    counts = {d[0]: 0 for d in DIVISIONS}
-    for ticket in tickets:
-        matches = len(set(ticket) & draw_set)
-        pb_hit = wheel_pb == req.powerball
-        for label, main_needed, pb_must_match, _ in DIVISIONS:
-            if matches == main_needed and pb_hit == pb_must_match:
-                counts[label] += 1
-                break
-
-    # Pool overlap
-    pool_set: set[int] = set()
-    for t in tickets:
-        pool_set.update(t)
-
-    divisions = []
-    total_prize = 0.0
-    for label, _, _, prize in DIVISIONS:
-        c = counts[label]
-        winnings = c * prize
-        if c:
-            divisions.append(
-                {
-                    "division": label,
-                    "winners": c,
-                    "prize_per_ticket": prize,
-                    "total": winnings,
-                }
-            )
-            total_prize += winnings
-
-    net = total_prize - cost
-    roi_pct = (net / cost * 100) if cost else 0.0
-
-    return {
-        "wheel": req.wheel,
-        "draw": sorted(req.draw),
-        "powerball": req.powerball,
-        "wheel_powerball": wheel_pb,
-        "pool_overlap": len(draw_set & pool_set),
-        "ticket_count": n_tickets,
-        "cost": round(cost, 2),
-        "divisions": divisions,
-        "total_prize": round(total_prize, 2),
-        "net": round(net, 2),
-        "roi_pct": round(roi_pct, 2),
-    }
+    return score_wheel(
+        req.wheel,
+        req.draw,
+        req.powerball,
+        draw_bonus=req.bonus,
+        draw_date=req.draw_date,
+        ticket_cost=_ticket_cost,
+    )
 
 
 @app.get("/check-strike", tags=["Analytics"])

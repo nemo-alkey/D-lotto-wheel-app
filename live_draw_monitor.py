@@ -422,7 +422,12 @@ def process_new_draw(draw: dict[str, Any], dry_run: bool = False) -> bool:
         if draw_exists(date):
             log(f"  Draw {date} already in database, skipping insert.")
         else:
-            new_id = insert_draw(date, numbers, bonus, pb)
+            try:
+                new_id = insert_draw(date, numbers, bonus, pb)
+            except ValueError as e:
+                # C4: invalid draw rejected at the DB boundary.
+                log(f"  ERROR: invalid draw {date}: {e} — aborting downstream actions.")
+                return False
             if new_id is None:
                 log("  ERROR: insert_draw failed — aborting downstream actions.")
                 return False

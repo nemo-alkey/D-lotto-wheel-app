@@ -249,6 +249,12 @@ class Settings(BaseSettings):
         default=1.50,
         description="Cost per ticket line in NZD.",
     )
+    lotto_only_ticket_cost: float = Field(
+        default=0.70,
+        description="Cost per Lotto-only line (no Powerball) in NZD. D (m16): "
+        "single source of truth for line pricing — the Powerball surcharge "
+        "is ticket_cost - lotto_only_ticket_cost.",
+    )
 
     # ------------------------------------------------------------------
     # External API
